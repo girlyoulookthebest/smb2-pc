@@ -58,12 +58,6 @@ void GXAdjustForOverscan(GXRenderModeObj *rmin, GXRenderModeObj *rmout, u16 hor,
     rmout->viYOrigin = rmin->viYOrigin + ver;
 }
 
-void GXSetDispCopySrc(u16 left, u16 top, u16 width, u16 height);
-void GXSetDispCopySrc_cached(u16 left, u16 top, u16 width, u16 height)
-{
-    GXSetDispCopySrc(left, top, width, height);
-}
-
 void VIConfigure(GXRenderModeObj *rm)
 {
     current_render_mode = rm;

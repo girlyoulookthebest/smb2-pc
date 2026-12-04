@@ -223,6 +223,14 @@ if(SMB2_GAME)
         ${SMB2_DECOMP_DIR}/src/billiards/*.c
         ${SMB2_DECOMP_DIR}/src/sel_ngc/*.c
     )
+    # main.dol units compiled from the decomp (one by one, not the whole
+    # src/dol directory: the rest is still replaced by shims)
+    list(APPEND GAME_SOURCES
+        ${SMB2_DECOMP_DIR}/src/dol/checksum.c
+        ${SMB2_DECOMP_DIR}/src/dol/gxcache.c
+        ${SMB2_DECOMP_DIR}/src/dol/gxutil.c
+        ${SMB2_DECOMP_DIR}/src/dol/avload.c
+    )
     if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
         message(FATAL_ERROR "The 64-bit game build needs clang (__ptr32 DPTR fields, "
             "docs/x64.md): use -DCMAKE_TOOLCHAIN_FILE=cmake/llvm-mingw64.cmake "
@@ -300,6 +308,12 @@ if(SMB2_GAME)
         target_compile_options(smb2_game PRIVATE -fgnu89-inline)
     endif()
 
+    # main_loop.c's PERF_TIMED writes g_some_perf_timer1[0..18]: on the GC
+    # that is the run of timer globals perf.c defines in a row.  As COMMON
+    # symbols the linker scattered them (g_some_render_flag, g_poolInfo,
+    # g_loaded_rel_count ... were overwritten with frame timings every tick).
+    set_source_files_properties(${SMB2_DECOMP_DIR}/src/main_loop/perf.c
+        PROPERTIES COMPILE_OPTIONS "-fno-common;$<$<C_COMPILER_ID:GNU>:-fno-toplevel-reorder>")
     # TUs built with "#pragma unsigned_char" on GC
     set_source_files_properties(
         ${SMB2_DECOMP_DIR}/src/main_loop/dialog.c

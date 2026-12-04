@@ -151,7 +151,7 @@ static int is_smb2_other_region(const PcCardFile *f)
 #define SAVE_DATA      0x2060    /* storymode_save_files, 0xF98 bytes */
 #define GATE_OFS       0x31C     /* pad stick gates (DOL lbl_80081AC0), bytes */
 
-u16 fn_800648C8(u32 size, void *data);     /* card_shim.c: the game's file checksum */
+u16 fn_800648C8(int size, void *data);     /* decomp src/dol/checksum.c: the game's file checksum */
 extern int8_t lbl_80081AC0[4][8][2];       /* input_sdl2.c: stick gates */
 
 /* multi-byte fields of storymode_save_files: { offset, size, count, stride } */

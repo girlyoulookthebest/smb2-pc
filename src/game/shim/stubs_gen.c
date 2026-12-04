@@ -13,12 +13,9 @@ int GXInitTexObjWrapMode() { shim_log_once("GXInitTexObjWrapMode"); return 0; }
 int GXInvalidateTexAll() { shim_log_once("GXInvalidateTexAll"); return 0; }
 int GXPeekZ() { shim_log_once("GXPeekZ"); return 0; }
 int GXPixModeSync() { shim_log_once("GXPixModeSync"); return 0; }
-int GXSetDispCopyDst_cached() { shim_log_once("GXSetDispCopyDst_cached"); return 0; }
 int GXSetDispCopyYScale() { shim_log_once("GXSetDispCopyYScale"); return 0; }
-int GXSetNumTexGens_cached() { shim_log_once("GXSetNumTexGens_cached"); return 0; }
 int GXSetVtxAttrFmt() { shim_log_once("GXSetVtxAttrFmt"); return 0; }
 int GXSetVtxDesc() { shim_log_once("GXSetVtxDesc"); return 0; }
-int GXSetZCompLoc_cached() { shim_log_once("GXSetZCompLoc_cached"); return 0; }
 int PADControlAllMotors() { shim_log_once("PADControlAllMotors"); return 0; }
 int PADControlMotor() { shim_log_once("PADControlMotor"); return 0; }
 int PERFDumpScreen() { shim_log_once("PERFDumpScreen"); return 0; }
@@ -56,9 +53,6 @@ int fn_8005AB6C() { shim_log_once("fn_8005AB6C"); return 0; }
 void *fn_8005AF8C() { shim_log_once("fn_8005AF8C"); return 0; }
 int fn_8005B334() { shim_log_once("fn_8005B334"); return 0; }
 int fn_8005B630() { shim_log_once("fn_8005B630"); return 0; }
-void *fn_80065C94() { shim_log_once("fn_80065C94"); return 0; }
-int fn_800668FC() { shim_log_once("fn_800668FC"); return 0; }
-int fn_80066C98() { shim_log_once("fn_80066C98"); return 0; }
 int fn_8006ABF0() { shim_log_once("fn_8006ABF0"); return 0; }
 int fn_8006AF40() { shim_log_once("fn_8006AF40"); return 0; }
 void *fn_8006F330() { shim_log_once("fn_8006F330"); return 0; }
@@ -67,21 +61,16 @@ int g_adxt_set_out_pan() { shim_log_once("g_adxt_set_out_pan"); return 0; }
 unsigned char g_another_stage_id[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
 unsigned char g_ape_face_gma_buf[32 * PC_STUB_SCALE] __attribute__((aligned(32))); /* NlObj* slot */
 unsigned char g_ape_face_tpl_buf[32 * PC_STUB_SCALE] __attribute__((aligned(32))); /* TPL* slot */
-int g_clear_prev_GX_settings_something2() { shim_log_once("g_clear_prev_GX_settings_something2"); return 0; }
 int g_create_some_threads() { shim_log_once("g_create_some_threads"); return 0; }
 int g_idle_function() { shim_log_once("g_idle_function"); return 0; }
 int g_read_inputs_and_maybe_reset_console() { shim_log_once("g_read_inputs_and_maybe_reset_console"); return 0; }
 int g_set_some_card_func_ptr() { shim_log_once("g_set_some_card_func_ptr"); return 0; }
 int g_set_some_func_ptr1() { shim_log_once("g_set_some_func_ptr1"); return 0; }
 int g_set_some_func_ptr3() { shim_log_once("g_set_some_func_ptr3"); return 0; }
-int g_set_some_func_ptrs2() { shim_log_once("g_set_some_func_ptrs2"); return 0; }
 int g_set_something_with_perf() { shim_log_once("g_set_something_with_perf"); return 0; }
 unsigned char g_some_stage_id[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
-int g_something_with_GX_vtx_desc() { shim_log_once("g_something_with_GX_vtx_desc"); return 0; }
 int get_gx_fifo_use_size2() { shim_log_once("get_gx_fifo_use_size2"); return 0; }
 unsigned char goal_gma_models[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
-int gx_begin_display_list_wrapper() { shim_log_once("gx_begin_display_list_wrapper"); return 0; }
-int gx_end_display_list_wrapper() { shim_log_once("gx_end_display_list_wrapper"); return 0; }
 unsigned char itemgroups_copy[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
 unsigned char lbl_16_bss_34050[480 * PC_STUB_SCALE] __attribute__((aligned(32)));
 unsigned char lbl_19_bss_18[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
@@ -248,9 +237,7 @@ unsigned char lbl_80198BA8[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
 unsigned char locale[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
 unsigned char new_arena_hi[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
 unsigned char old_arena_hi[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
-int set_alloc_from_heap_func_ptr() { shim_log_once("set_alloc_from_heap_func_ptr"); return 0; }
 int set_console_reset_callback() { shim_log_once("set_console_reset_callback"); return 0; }
-int set_free_to_heap_func_ptr() { shim_log_once("set_free_to_heap_func_ptr"); return 0; }
 unsigned char worm_surface_gma_model[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
 unsigned char wormhole_gma_model[32 * PC_STUB_SCALE] __attribute__((aligned(32)));
 /* sel_ngc_option DOL refs (sizes from symbols.txt); lbl_80145210, lbl_80081AC0

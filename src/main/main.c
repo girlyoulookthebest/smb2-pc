@@ -414,6 +414,14 @@ int main(int argc, char* argv[]) {
         printf("[lang] locale %d (%s)\n", l, "en\0de\0fr\0es\0it\0ja" + 3 * l);
         pc_font_ext_init(l);   /* Japanese: the font's kanji pages */
     }
+    {   /* the DOL init's GX helper init (g_init_gx -> gxutil_init) and
+         * avdisp/GX-cache init (g_init_console 0x800069BC -> fn_800694F4),
+         * which run before the REL on GC */
+        extern void gxutil_init(void);
+        extern void fn_800694F4(void);
+        gxutil_init();
+        fn_800694F4();
+    }
     printf("\nHanding off to SMB2 _prolog()...\n\n");
     fflush(stdout);
     _prolog();

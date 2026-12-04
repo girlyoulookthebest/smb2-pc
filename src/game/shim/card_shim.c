@@ -682,30 +682,8 @@ static void fill_offsets(const CardEntry *e, CARDStat *st)
 /* ------------------------------------------------------------------ */
 /* game file checksum                                                  */
 
-/* fn_800648C8 (main.dol .text, 0x4C bytes): CRC-16/CCITT-FALSE complement
- * (init 0xFFFF, poly 0x1021, result ~crc) over `size` bytes, using the
- * table at lbl_80080EA0 (identical to the standard 0x1021 table).
- * memcard.c stores it in the first u16 of every game file it writes and
- * checks it on load. */
-u16 fn_800648C8(u32 size, void *data)
-{
-    static u16 table[256];
-    const u8 *p = (const u8 *)data;
-    u32 crc = 0xFFFF;
-    int i, j;
-
-    if (!table[1]) {
-        for (i = 0; i < 256; i++) {
-            u32 c = (u32)i << 8;
-            for (j = 0; j < 8; j++)
-                c = (c & 0x8000) ? (c << 1) ^ 0x1021 : c << 1;
-            table[i] = (u16)c;
-        }
-    }
-    while (size--)
-        crc = (crc << 8) ^ table[((crc >> 8) ^ *p++) & 0xFF];
-    return (u16)~crc;
-}
+/* fn_800648C8, the game's file checksum (CRC-16/CCITT-FALSE complement),
+ * is compiled from the decomp (src/dol/checksum.c). */
 
 /* ------------------------------------------------------------------ */
 /* API                                                                 */

@@ -257,7 +257,7 @@ void pc_swap_gma_model(void *modelData)
 }
 
 /* Swap a whole GMA archive in place, right after load and before the
- * offset->pointer fixup in g_init_gma below. */
+ * offset->pointer fixup in g_init_gma below (avload.c g_load_gma). */
 void pc_swap_gma(void *gmaFileData)
 {
     u8 *p = (u8 *)gmaFileData;
@@ -293,38 +293,10 @@ void pc_swap_gma(void *gmaFileData)
     }
 }
 
-/* ---- PC implementations of the asm-only avload GMA entry points ----
- *
- * Mirrored from the GC asm (auto_03_80053ABC_text.s); they use the
- * decomp's C file/heap APIs (like bitmap.c's load_bmp) instead of the
- * original DVD function-pointer table.  g_init_gma_model_materials
- * (asm 0x8006A9C8) is weak here; avdisp_shim.c provides the real one. */
-
-/* struct File, file.h: 0x50 bytes on GC/32-bit, larger on x64 (the
- * DVDFileInfo inside holds pointers); keep headroom and check it. */
-struct PcFile { u8 raw[0x100]; };
-#include "file.h"
-_Static_assert(sizeof(struct File) <= sizeof(struct PcFile), "PcFile too small");
-#define file_open(n, f) file_open((n), (struct File *)(f))
-#define file_close(f) file_close((struct File *)(f))
-#define file_size(f) file_size((struct File *)(f))
-#define file_read(f, d, s, o) file_read((struct File *)(f), (d), (s), (o))
-extern int  currentHeap;
-extern void *alloc_from_heap_or_panic(int heap, u32 size, char *file, int line);
-u32 OSCheckHeap(int heap);
-
-/* SMB2_HEAP_LOG=1: log every GMA/TPL load with the current heap's free space */
-static void heap_log(const char *what, const char *file, u32 size)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("SMB2_HEAP_LOG");
-        on = (e && *e && *e != '0');
-    }
-    if (on)
-        fprintf(stderr, "[heaplog] %s %s size %u heap %d free %u\n", what, file,
-                size, currentHeap, OSCheckHeap(currentHeap));
-}
+/* ---- g_init_gma (avdisp.c 0x8006A8DC; the port's stand-in until avdisp.c
+ * is compiled).  The loaders (g_load_gma, g_load_tpl, g_load_raw_gma and the
+ * free functions) are the decomp's src/dol/avload.c, which swaps the file
+ * right after the read (pc_swap_gma / pc_swap_tpl / pc_swap_gma_model). */
 
 struct PcGMA                                    /* struct GMA, avdisp.h */
 {
@@ -332,6 +304,7 @@ struct PcGMA                                    /* struct GMA, avdisp.h */
     u8 * DPTR modelsBase;                       /* on x64 (docs/x64.md) */
     u8 * DPTR modelEntries;                     /* { model ptr; name ptr } */
     char * DPTR namesBase;
+    u32 flags;                                  /* bit 0: don't free */
 };
 
 struct PcGMAEntry
@@ -351,18 +324,16 @@ __attribute__((weak)) void g_init_gma_model_materials(void *model, void *tpl,
 
 static char s_invalidModelName[] = "invalid_model";
 
-/* asm 0x8006A8DC: the single offset->pointer fixup for a GMA archive.
- * PC port: the byte swap runs here, before the fixup touches the data. */
+/* asm 0x8006A8DC: the single offset->pointer fixup for a GMA archive */
 void g_init_gma(struct PcGMA *gma, u8 *fileData, void *tpl)
 {
     u32 i;
-
-    pc_swap_gma(fileData);  /* PC port: GMA data is big-endian on disc */
 
     gma->numModels = *(u32 *)(fileData + 0);
     gma->modelsBase = fileData + *(u32 *)(fileData + 4);
     gma->modelEntries = fileData + 8;
     gma->namesBase = (char *)(gma->modelEntries + gma->numModels * 8);
+    gma->flags = 0;
     for (i = 0; i < gma->numModels; i++) {
         struct PcGMAEntry *entry =
             (struct PcGMAEntry *)(gma->modelEntries + i * 8);
@@ -377,140 +348,9 @@ void g_init_gma(struct PcGMA *gma, u8 *fileData, void *tpl)
     }
 }
 
-/* asm 0x80065AA8: load a .gma archive; the GMA struct (0x20 bytes incl.
- * padding) is allocated in front of the raw file data. */
-struct PcGMA *g_load_gma(char *file, void *tpl)
-{
-    struct PcFile f __attribute__((aligned(32)));
-    struct PcGMA *gma;
-    u8 *fileData;
-    u32 size;
-
-    if (!file_open(file, &f))
-        return 0;
-    size = file_size(&f);
-    heap_log("gma", file, size);
-    gma = alloc_from_heap_or_panic(currentHeap,
-                                   ((size + 0x1F) & ~0x1Fu) + 0x20,
-                                   "endian_gma.c", __LINE__);
-    /* +0x10 bit0 is the "don't free" flag g_something_freeing_heap tests;
-     * it lives in the header padding, so clear it explicitly */
-    memset((u8 *)gma + 0x10, 0, 0x10);
-    fileData = (u8 *)gma + 0x20;
-    if (file_read(&f, fileData, size, 0) < 0) {
-        fprintf(stderr, "g_load_gma: cannot read <%s>\n", file);
-        file_close(&f);
-        return 0;
-    }
-    file_close(&f);
-    g_init_gma(gma, fileData, tpl);
-    return gma;
-}
-
-/* asm 0x80065CA8: load a .tpl texture archive; the TPL struct (0x20 bytes
- * incl. padding) is allocated in front of the raw file data.  pc_swap_tpl
- * swaps the headers only; the texel payload stays big-endian and is
- * decoded by the renderer.  As in the original there is no LZ path and no
- * imageOffset fixup (consumers use tpl->fileData + imageOffset). */
-extern void pc_swap_tpl(void *fileData);
-
-struct PcTPL                                   /* struct TPL, bitmap.h */
-{
-    u32 numTextures;
-    u8 * DPTR texHeaders;
-    u8 * DPTR fileData;
-    void * DPTR texObjs;
-};
-
-struct PcTPL *g_load_tpl(char *file)
-{
-    struct PcFile f __attribute__((aligned(32)));
-    struct PcTPL *tpl;
-    u8 *fileData;
-    u32 size;
-
-    if (!file_open(file, &f))
-        return 0;
-    size = file_size(&f);
-    heap_log("tpl", file, size);
-    tpl = alloc_from_heap_or_panic(currentHeap,
-                                   ((size + 0x1F) & ~0x1Fu) + 0x20,
-                                   "endian_gma.c", __LINE__);
-    fileData = (u8 *)tpl + 0x20;
-    if (file_read(&f, fileData, size, 0) < 0) {
-        fprintf(stderr, "g_load_tpl: cannot read <%s>\n", file);
-        file_close(&f);
-        return 0;
-    }
-    file_close(&f);
-    pc_swap_tpl(fileData); /* PC port: TPL headers are big-endian on disc */
-    tpl->numTextures = *(u32 *)fileData;
-    tpl->texHeaders = fileData + 4;
-    tpl->fileData = fileData;
-    tpl->texObjs = 0;
-    return tpl;
-}
-
-/* ---- scene teardown (asm 0x80065BF8 / 0x80065DC4) --------------------
- * On GC these free through the one-arg os_free_to_heap_func_ptr while
- * currentHeap has already moved on to the next scene's heap, so the PC
- * versions free to whichever heap owns the pointer. */
-extern void pc_free_to_owning_heap(void *ptr);
-
-void g_something_freeing_heap(struct PcGMA *gma)
-{
-    u32 i;
-
-    if (!gma)
-        return;
-    for (i = 0; i < gma->numModels; i++) {
-        u8 *model = ((struct PcGMAEntry *)(gma->modelEntries + i * 8))->model;
-        if (model) {
-            /* per-model GXTexObj array, alloc'd by
-             * g_init_gma_model_materials when no shared buffer was given */
-            void *texObjs = (void *)(uptr)*(u32 *)(model + 0x24); /* DPTR slot */
-            if (texObjs)
-                pc_free_to_owning_heap(texObjs);
-        }
-    }
-    if (!(*(u32 *)((u8 *)gma + 0x10) & 1))   /* bit0 = "don't free" */
-        pc_free_to_owning_heap(gma);
-}
-
-void g_something_freeing_heap_2(struct PcTPL *tpl)
-{
-    if (!tpl)
-        return;
-    if (!((uptr)tpl->texObjs & 1)) /* bit0 = "don't free" */
-        pc_free_to_owning_heap(tpl);
-}
-
-/* asm 0x80065984: load a single raw GCMF model (.gcm, test mode only). */
-void *g_load_raw_gma(char *file, void *tpl)
-{
-    struct PcFile f __attribute__((aligned(32)));
-    u8 *model;
-    u32 size;
-
-    if (!file_open(file, &f))
-        return 0;
-    size = file_size(&f);
-    model = alloc_from_heap_or_panic(currentHeap, (size + 0x1F) & ~0x1Fu,
-                                     "endian_gma.c", __LINE__);
-    if (file_read(&f, model, size, 0) < 0) {
-        fprintf(stderr, "g_load_raw_gma: cannot read <%s>\n", file);
-        file_close(&f);
-        return 0;
-    }
-    file_close(&f);
-    pc_swap_gma_model(model); /* PC port: big-endian on disc */
-    if (*(u32 *)model != GCMF_MAGIC_NATIVE) {
-        fprintf(stderr, "invalid model format <%s>\n", file);
-        return 0;
-    }
-    g_init_gma_model_materials(model, tpl, 0);
-    return model;
-}
+struct PcTPL;
+struct PcGMA *g_load_gma(char *file, void *tpl);
+struct PcTPL *g_load_tpl(char *file);
 
 /* asm 0x80006DA8 (load_common_gma_tpl, DOL init): loads init/common.tpl +
  * init/common.gma into init_common_tpl/init_common_gma.  On PC the DOL

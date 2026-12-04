@@ -97,8 +97,9 @@ static void texcopy_fix_obj(GXTexObj* obj);
 static void gxfx_tev_order(int s, int coord, int map, int color);
 static void gxfx_tev_cin(int s, int a, int b, int c, int d);
 static void gxfx_tev_ain(int s, int a, int b, int c, int d);
-void GXSetTevColorOp_cached(int s, int op, int bias, int scale, uint8_t clamp, int out);
-void GXSetTevAlphaOp_cached(int s, int op, int bias, int scale, uint8_t clamp, int out);
+static void gxfx_tev_op(int (*dst)[4], int s, int op, int bias, int scale, int clamp, int outReg);
+static void gxfx_enter(void);
+static void gxfx_set_tev_op_inputs(int s, int mode);
 static void gxfx_num_stages(int n);
 static void gxfx_kcolor(int id, GXColor color);
 static void gxfx_ksel(int s, int sel, int alpha);
@@ -572,9 +573,6 @@ void GXSetLineWidth(uint8_t width, int texOffset) {
     (void)texOffset;
     if (g_core) gx_flush_pending(g_core);
     s_gx_line_width = width ? width : 1;
-}
-void GXSetLineWidth_cached(uint8_t width, int texOffset) {
-    GXSetLineWidth(width, texOffset);
 }
 
 static float det3(float m[3][3]) {
@@ -1149,9 +1147,6 @@ void GXSetCopyClear(ShimGXColor c, uint32_t z) {
     s_copy_clear_z = (float)(z & 0xFFFFFF) / 16777215.0f;
 }
 
-void GXSetCopyClear_cached(ShimGXColor c, uint32_t z) {
-    GXSetCopyClear(c, z);
-}
 
 /* On GC the GXCopyDisp in here IS the present: it copies the finished EFB to
  * the XFB for scanout and then clears the EFB.  So on PC the swap must happen
@@ -1199,8 +1194,13 @@ void gx_start_new_frame(void) {
     if (g_core)
         core_clear(g_core, s_copy_clear_rgba,
                                 s_copy_clear_z, 0);
-    GXSetZMode(1, 3 /* GX_LEQUAL */, 1);
-    GXSetAlphaCompare(7 /* ALWAYS */, 0, 0 /* AND */, 7, 0);
+    {   /* g_gx_reset_z_and_alpha_compare_modes (0x80064B84) */
+        extern void GXSetZMode_cached(uint8_t, int, uint8_t);
+        extern void GXSetZCompLoc_cached(uint8_t);
+        GXSetZMode_cached(1, 3 /* GX_LEQUAL */, 1);
+        GXSetAlphaCompare(7 /* ALWAYS */, 0, 0 /* AND */, 7, 0);
+        GXSetZCompLoc_cached(1);
+    }
     {
         extern void gx_ui_tev_disable(void);
         gx_ui_tev_disable();
@@ -1228,11 +1228,6 @@ void GXSetScissor(uint32_t left, uint32_t top, uint32_t width, uint32_t height) 
     if (g_core) core_set_scissor(g_core, left, top, width, height);
 }
 
-/* Game-side cached wrapper (gx.h): the GC version skips redundant writes;
- * here every call is forwarded so the backend state always matches. */
-void GXSetScissor_cached(uint32_t left, uint32_t top, uint32_t width, uint32_t height) {
-    GXSetScissor(left, top, width, height);
-}
 
 /* PC settings: a window resize between frames (settings overlay) must not
  * leave the backend viewport/scissor at the old size's mapping. */
@@ -1281,6 +1276,16 @@ void GXSetZMode(uint8_t compareEnable, int func, uint8_t updateEnable) {
     if (g_core) core_set_z_mode(g_core, compareEnable, func, updateEnable);
 }
 
+/* Display list recording: not on PC (only perf.c's debug meter records
+ * one, through gxutil.c's wrappers) */
+void GXBeginDisplayList(void* list, uint32_t size) { (void)list; (void)size; }
+uint32_t GXEndDisplayList(void) { return 0; }
+
+void GXSetColorUpdate(uint8_t updateEnable) {
+    /* only reached through GXSetColorUpdate_cached, which nothing calls */
+    (void)updateEnable;
+}
+
 void GXSetZCompLoc(uint8_t beforeTex) {
     /* Z compare location - not needed for PC */
 }
@@ -1298,35 +1303,11 @@ uint16_t GXGetTexObjWidth(GXTexObj* obj)  { return obj ? obj->width : 0; }
 uint16_t GXGetTexObjHeight(GXTexObj* obj) { return obj ? obj->height : 0; }
 uint32_t GXGetTexObjFmt(GXTexObj* obj)    { return obj ? obj->format : 0; }
 void*    GXGetTexObjData(GXTexObj* obj)   { return obj ? obj->image_data : NULL; }
-/* point a texture object at other texels of the same size and format
- * (Monkey Billiards draws every numbered ball with one model, swapping its
- * texture's data per ball) */
-void GXInitTexObjData(GXTexObj* obj, void* image)
-{
-    if (!obj || obj->image_data == image) return;
-    GXInitTexObj(obj, image, obj->width, obj->height, (int)obj->format, obj->wrapS, obj->wrapT, obj->mipmap);
-}
 uint8_t  GXGetTexObjWrapS(GXTexObj* obj)  { return obj ? obj->wrapS : 0; }
 uint8_t  GXGetTexObjWrapT(GXTexObj* obj)  { return obj ? obj->wrapT : 0; }
 uint8_t  GXGetTexObjMipMap(GXTexObj* obj) { return obj ? obj->mipmap : 0; }
 
-/* gxcache.c variants: same semantics, the GC-side register cache is moot here */
-void GXSetBlendMode_cached(int type, int srcFactor, int dstFactor, int op) {
-    GXSetBlendMode(type, srcFactor, dstFactor, op);
-}
-void GXSetZMode_cached(uint8_t compareEnable, int func, uint8_t updateEnable) {
-    GXSetZMode(compareEnable, func, updateEnable);
-}
-/* gxcache.c: report the current Z mode so callers can restore it (sprite.c
- * draw_sprite_draw_request with flag bit 21, nl2ngc.c). */
-void g_read_something_from_prev_GX_settings(uint8_t *compareEnable, int *func, uint8_t *updateEnable) {
-    *compareEnable = g_core ? g_core->current_z_compare : 1;
-    *func = g_core ? g_core->current_z_func : GX_LEQUAL;
-    *updateEnable = g_core ? g_core->current_z_update : 1;
-}
-void GXSetCullMode_cached(int mode) {
-    GXSetCullMode(mode);
-}
+/* The *_cached setters (GX shadow state) are the decomp's src/dol/gxcache.c. */
 
 void GXSetNumChans(uint8_t n) {
     /* Number of color channels */
@@ -1348,17 +1329,11 @@ void GXSetTevColorIn(int stage, int a, int b, int c, int d) {
     gxfx_tev_cin(stage, a, b, c, d);
 }
 
-void GXSetTevColorOp(int stage, int tevOp, int bias, int scale, int clamp, int outReg) {
-    GXSetTevColorOp_cached(stage, tevOp, bias, scale, (uint8_t)clamp, outReg);
-}
 
 void GXSetTevAlphaIn(int stage, int a, int b, int c, int d) {
     gxfx_tev_ain(stage, a, b, c, d);
 }
 
-void GXSetTevAlphaOp(int stage, int tevOp, int bias, int scale, int clamp, int outReg) {
-    GXSetTevAlphaOp_cached(stage, tevOp, bias, scale, (uint8_t)clamp, outReg);
-}
 
 /* GXSetTevColor: the 2D code sets GX_TEVREG0 (id 1, multiply color) and
  * GX_TEVREG1 (id 2, add color) before each sprite/glyph draw; stage 0 is
@@ -1406,11 +1381,9 @@ void GXSetTevKAlphaSel(int stage, int sel) {
 }
 
 void GXSetTevSwapMode(int stage, int ras, int tex) { gxfx_swap_mode(stage, ras, tex); }
-void GXSetTevSwapMode_cached(int stage, int ras, int tex) { gxfx_swap_mode(stage, ras, tex); }
 void GXSetTevSwapModeTable(int id, int r, int g, int b, int a) { gxfx_swap_table(id, r, g, b, a); }
-void GXSetTevSwapModeTable_cached(int id, int r, int g, int b, int a) { gxfx_swap_table(id, r, g, b, a); }
 
-void GXSetTexCoordGen2(int dst, int func, int src, int mtx, int normalize, int postMtx) {
+void GXSetTexCoordGen2(int dst, int func, int src, int mtx, uint8_t normalize, int postMtx) {
     tex_rec_texgen(dst, func, src, normalize, postMtx);
     if (g_core && dst >= 0 && dst < 8 &&
         g_core->current_tex_coord_gen[dst] != mtx) {
@@ -1423,9 +1396,6 @@ void GXSetTexCoordGen(int dst, int func, int src, int mtx) {
     GXSetTexCoordGen2(dst, func, src, mtx, 0, 125 /* GX_PTIDENTITY */);
 }
 
-void GXSetTexCoordGen2_cached(int dst, int func, int src, int mtx, int normalize, int postMtx) {
-    GXSetTexCoordGen2(dst, func, src, mtx, normalize, postMtx);
-}
 
 void GXLoadTexMtxImm(const Mtx mtx, int id, int type) {
     /* GX texmtx ids: GX_TEXMTX0=30, then every 3; GX_IDENTITY=60 */
@@ -1816,17 +1786,63 @@ void GXInitTexObjLOD(GXTexObj* obj, int minFilt, int magFilt, float minLod, floa
     g_gpu->tex_lod(h, obj->mipmap, minFilt, magFilt, minLod, maxLod, lodBias, maxAniso);
 }
 
-void GXLoadTexObj(GXTexObj* obj, int map) {
-    if (g_mtx_trace > 0 && obj)
-        fprintf(stderr, "[trace] loadtex map=%d id=%08x %ux%u fmt=%u img=%p\n",
-                map, obj->tex_id,
-                obj->width, obj->height, obj->format, obj->image_data);
+/* GXInitTexObjData: the same texture object (size, format, wrap, filters)
+ * over other texels (avdisp fn_80066C98: the alternate monkey colours;
+ * Monkey Billiards: one ball model, its texture data swapped per ball) */
+void GXInitTexObjData(GXTexObj* obj, void* image) {
+    TexRec lod;
+    int have_lod = 0;
+    if (!obj || !g_core) return;
+    if (obj->tex_id && obj->tex_id < TC_ID_BASE && obj->tex_id <= (uint32_t)s_ntr) {
+        TexRec* r = &s_tr[obj->tex_id - 1];
+        if (r->lod_set) { lod = *r; have_lod = 1; }
+    }
+    GXInitTexObj_impl(obj, image, obj->width, obj->height, (int)obj->format,
+                      obj->wrapS, obj->wrapT, obj->mipmap);
+    if (have_lod && obj->tex_id && obj->tex_id < TC_ID_BASE) {
+        TexRec* r = &s_tr[obj->tex_id - 1];
+        if (!r->lod_set && r->handle) {
+            r->lod_set = 1;
+            r->lod_min_f = lod.lod_min_f; r->lod_mag_f = lod.lod_mag_f;
+            r->lod_aniso = lod.lod_aniso;
+            r->lod_min = lod.lod_min; r->lod_max = lod.lod_max; r->lod_bias = lod.lod_bias;
+            g_gpu->tex_lod(r->handle, r->mip, lod.lod_min_f, lod.lod_mag_f, lod.lod_min,
+                           lod.lod_max, lod.lod_bias, lod.lod_aniso);
+        }
+    }
+}
+
+/* GX texmap state: the object last loaded into each map.  The game's
+ * GXLoadTexObj_cached (gxcache.c) skips a load whose object equals the cached
+ * one; the GC then keeps sampling the same memory, while the PC binding may
+ * have to follow (an EFB copy re-rendered into that memory, a texture record
+ * re-inited after its memory was rewritten), so a skipped load re-binds the
+ * map's current object (pc_gx_texmap_refresh) without changing GX state. */
+static GXTexObj s_texmap_obj[8];
+static uint8_t s_texmap_set[8];
+
+static void gx_load_tex_obj(GXTexObj* obj, int map) {
     texcopy_fix_obj(obj);
     if (g_core) core_bind_texture(g_core, map, obj);
 }
 
-void GXLoadTexObj_cached(GXTexObj* obj, int map) {
-    GXLoadTexObj(obj, map);
+void GXLoadTexObj(GXTexObj* obj, int map) {
+    if (obj && map >= 0 && map < 8) {
+        s_texmap_obj[map] = *obj;
+        s_texmap_set[map] = 1;
+    }
+    if (g_mtx_trace > 0 && obj)
+        fprintf(stderr, "[trace] loadtex map=%d id=%08x %ux%u fmt=%u img=%p\n",
+                map, obj->tex_id,
+                obj->width, obj->height, obj->format, obj->image_data);
+    gx_load_tex_obj(obj, map);
+    if (obj && map >= 0 && map < 8)
+        s_texmap_obj[map] = *obj;   /* with the binding fix-ups */
+}
+
+void pc_gx_texmap_refresh(int map) {
+    if (map >= 0 && map < 8 && s_texmap_set[map])
+        gx_load_tex_obj(&s_texmap_obj[map], map);
 }
 
 void GXSetCurrentMtx(int id) {
@@ -1836,12 +1852,13 @@ void GXSetCurrentMtx(int id) {
     }
 }
 
-/* Game-side projection API.  g_something_with_GXSetProjectionv(m, type) sets
- * the projection from a full row-major Mtx44 (type: 0 perspective, 1 ortho);
- * GXGetProjectionv/g_smth_with_projection_mtx save and restore it through
- * the SDK's 7-float form { type, m00, a, m11, b, m22, m23 } where a/b are
- * m02/m12 for perspective and m03/m13 for ortho. */
-void g_something_with_GXSetProjectionv(const Mtx44 m, int type) {
+/* Projection.  The game sets it through gxcache.c
+ * g_something_with_GXSetProjectionv(m, type) -> g_smth_with_projection_mtx(p)
+ * -> GXSetProjectionv(p), in the SDK's 7-float form
+ * { type, m00, a, m11, b, m22, m23 } where a/b are m02/m12 for perspective
+ * and m03/m13 for ortho (type: 0 perspective, 1 ortho); GXGetProjectionv
+ * reads it back in the same form. */
+static void gx_set_projection(const Mtx44 m, int type) {
     Mtx44 canon;
     if (!g_core) return;
     gx_flush_pending(g_core); /* don't draw queued verts with the new proj */
@@ -1878,7 +1895,7 @@ void GXGetProjectionv(float* p) {
     memcpy(p, g_core->proj_vec, sizeof(g_core->proj_vec));
 }
 
-void g_smth_with_projection_mtx(const float* p) {
+void GXSetProjectionv(const float* p) {
     Mtx44 m;
     int type = (int)p[0];
 
@@ -1896,8 +1913,10 @@ void g_smth_with_projection_mtx(const float* p) {
         m[1][2] = p[4];
         m[3][2] = -1.0f;
     }
-    g_something_with_GXSetProjectionv(m, type);
+    gx_set_projection(m, type);
 }
+
+
 
 void GXBegin(int type, int vtxFmt, uint16_t nverts) {
     if (g_core) core_begin(g_core, type, vtxFmt, nverts);
@@ -2344,6 +2363,9 @@ static void gxfx_trace(void) {
  * partially-configured GX draw doesn't inherit some earlier draw's setup. */
 static void gxfx_leave(void) {
     int i;
+    extern void pc_gxcache_forget_tev(void);
+    /* this resets TEV state behind the game's GX cache (gxcache.c) */
+    pc_gxcache_forget_tev();
     gxind_reset();
     /* every avdisp TEV stage sets its swap mode (0/0 except the alpha
      * layers, which the avdisp shim sets itself) */
@@ -2404,12 +2426,6 @@ void GXSetChanCtrl(int chan, uint8_t enable, int ambSrc, int matSrc,
     }
 }
 
-void opti_GXSetChanCtrl(int chan, uint8_t enable, int ambSrc, int matSrc,
-                        uint32_t lightMask, int diffFn, int attnFn) {
-    GXSetChanCtrl(chan, enable, ambSrc, matSrc, lightMask, diffFn, attnFn);
-}
-
-void GXSetNumChans_cached(uint8_t n) { (void)n; }
 
 /* ---- lights (Dolphin SDK GXInitLight* math) ---- */
 void GXInitLightSpot(GxfxLightObj* obj, float cutoff, int spotFn) {
@@ -2529,45 +2545,39 @@ static void gxfx_tev_op(int (*dst)[4], int s, int op, int bias, int scale, int c
     dst[s][3] = (clamp ? 1 : 0) | ((outReg & 3) << 1);
 }
 
-void g_GXSetTevOrder_wrapper(int stage, int coord, int map, int color) { gxfx_tev_order(stage, coord, map, color); }
-void GXSetTevColorIn_cached(int s, int a, int b, int c, int d) { gxfx_tev_cin(s, a, b, c, d); }
-void GXSetTevAlphaIn_cached(int s, int a, int b, int c, int d) { gxfx_tev_ain(s, a, b, c, d); }
-void GXSetTevColorOp_cached(int s, int op, int bias, int scale, uint8_t clamp, int out) {
-    gxfx_tev_op(s_gx.cop, s, op, bias, scale, clamp, out);
+void GXSetTevColorOp(int stage, int tevOp, int bias, int scale, uint8_t clamp, int outReg) {
+    gxfx_tev_op(s_gx.cop, stage, tevOp, bias, scale, clamp, outReg);
 }
-void GXSetTevAlphaOp_cached(int s, int op, int bias, int scale, uint8_t clamp, int out) {
-    gxfx_tev_op(s_gx.aop, s, op, bias, scale, clamp, out);
+void GXSetTevAlphaOp(int stage, int tevOp, int bias, int scale, uint8_t clamp, int outReg) {
+    gxfx_tev_op(s_gx.aop, stage, tevOp, bias, scale, clamp, outReg);
 }
-/* the game's GXSetTevOp twin (asm 0x800075A4): inputs only */
-void g_GXSetTevColorIn_GXSetTevAlphaIn_wrapper(int stage, int mode) {
+/* SDK GXSetTevOp (the game's own twin is gxcache.c
+ * g_GXSetTevColorIn_GXSetTevAlphaIn_wrapper) */
+void GXSetTevOp(int stage, int mode) {
     if (stage < 0 || stage >= 16) return;
     gxfx_enter();
     gxfx_set_tev_op_inputs(stage, mode);
+    GXSetTevColorOp(stage, 0, 0, 0, 1, 0);
+    GXSetTevAlphaOp(stage, 0, 0, 0, 1, 0);
 }
-void GXSetTevOp(int stage, int mode) {
-    g_GXSetTevColorIn_GXSetTevAlphaIn_wrapper(stage, mode);
-    GXSetTevColorOp_cached(stage, 0, 0, 0, 1, 0);
-    GXSetTevAlphaOp_cached(stage, 0, 0, 0, 1, 0);
-}
+/* gxcache.c: a TEV/channel setter was skipped (unchanged): the game still
+ * configured GX for the next draws, so they take the GXFX path */
+void pc_gx_tev_touch(void) { gxfx_enter(); }
 static void gxfx_num_stages(int n) {
     if (n == s_gx.n_stages) return;
     gxfx_touch();
     s_gx.n_stages = n;
 }
-void GXSetNumTevStages_cached(uint8_t n) { gxfx_num_stages(n); }
 static void gxfx_kcolor(int id, GXColor color) {
     if (id < 0 || id >= 4) return;
     gxfx_touch();
     gxfx_color4(s_gx.kcolor[id], color);
 }
-void GXSetTevKColor_cached(int id, GXColor color) { gxfx_kcolor(id, color); }
 static void gxfx_ksel(int s, int sel, int alpha) {
     if (s < 0 || s >= 16) return;
     gxfx_touch();
     if (alpha) s_gx.kasel[s] = sel; else s_gx.ksel[s] = sel;
 }
-void GXSetTevKColorSel_cached(int s, int sel) { gxfx_ksel(s, sel, 0); }
-void GXSetTevKAlphaSel_cached(int s, int sel) { gxfx_ksel(s, sel, 1); }
 /* TEV swap (GXSetTevSwapMode / GXSetTevSwapModeTable, see gxfx_defaults) */
 static void gxfx_swap_mode(int s, int ras, int tex) {
     if (s < 0 || s >= 16) return;
@@ -2660,7 +2670,6 @@ void GXSetNumIndStages(uint8_t n) {
     gxfx_touch();
     s_gx.ind_n = v;
 }
-void GXSetNumIndStages_cached(uint8_t n) { GXSetNumIndStages(n); }
 
 void GXSetIndTexOrder(int indStage, int texCoord, int texMap) {
     if (indStage < 0 || indStage >= 4) return;
@@ -2671,9 +2680,6 @@ void GXSetIndTexOrder(int indStage, int texCoord, int texMap) {
     gxfx_touch();
     s_gx.ind_ord[indStage][0] = texCoord;
     s_gx.ind_ord[indStage][1] = texMap;
-}
-void GXSetIndTexOrder_cached(int indStage, int texCoord, int texMap) {
-    GXSetIndTexOrder(indStage, texCoord, texMap);
 }
 
 /* GX_ITS_1..GX_ITS_256 = 0..8: the coordinate is divided by 2^scale */
@@ -2693,7 +2699,7 @@ void GXSetIndTexCoordScale(int indStage, int scaleS, int scaleT) {
  * writes the set of the same index (matrix and scale), and the dynamic
  * S/T modes then read that set's scale (Dolphin: indtexmtx[(id & 3) - 1].w).
  * Elements are stored as s0.10 fixed point like the BP registers. */
-void GXSetIndTexMtx(int id, const float mtx[2][3], int scaleExp) {
+void GXSetIndTexMtx(int id, const float mtx[2][3], int8_t scaleExp) {
     int i, j, k = (id >= 1 && id <= 3) ? id - 1 : (id >= 5 && id <= 7) ? id - 5
                 : (id >= 9 && id <= 11) ? id - 9 : -1;
     if (k < 0 || !mtx) return;
@@ -2706,12 +2712,9 @@ void GXSetIndTexMtx(int id, const float mtx[2][3], int scaleExp) {
         }
     s_gx.ind_exp[k] = scaleExp < -17 ? -17 : (scaleExp > 46 ? 46 : scaleExp);
 }
-void g_GXSetIndTexMtx_wrapper(int id, const float mtx[2][3], int scaleExp) {
-    GXSetIndTexMtx(id, mtx, scaleExp);
-}
 
 void GXSetTevIndirect(int stage, int indStage, int format, int biasSel, int mtxSel,
-                      int wrapS, int wrapT, int addPrev, int utcLod, int alphaSel) {
+                      int wrapS, int wrapT, uint8_t addPrev, uint8_t utcLod, int alphaSel) {
     int v[4];
     (void)utcLod;  /* unnormalized-coord LOD: no PC equivalent */
     if (stage < 0 || stage >= 16) return;
@@ -2725,17 +2728,10 @@ void GXSetTevIndirect(int stage, int indStage, int format, int biasSel, int mtxS
     gxfx_touch();
     memcpy(s_gx.tev_ind[stage], v, sizeof(v));
 }
-void GXSetTevIndirect_cached(int stage, int indStage, int format, int biasSel, int mtxSel,
-                             int wrapS, int wrapT, int addPrev, int utcLod, int alphaSel) {
-    GXSetTevIndirect(stage, indStage, format, biasSel, mtxSel, wrapS, wrapT,
-                     addPrev, utcLod, alphaSel);
-}
 
 void GXSetTevDirect(int stage) {
     GXSetTevIndirect(stage, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 }
-/* the game's cached GXSetTevDirect (asm: compares, then zeroes the stage) */
-void g_GXSetTevIndirect_zero_if_different(int stage) { GXSetTevDirect(stage); }
 
 /* SDK convenience wrappers (libogc/SDK GXTev.c) */
 void GXSetTevIndWarp(int stage, int indStage, uint8_t signedOffset, uint8_t replaceMode, int matSel) {
@@ -2829,68 +2825,79 @@ int gx_tex_gxfx_active(void) {
     return s_gx.mode != 0 && g_core && !g_core->ui_tev;
 }
 
-/* ---- fog: DOL g_something_with_fog / fn_80066520 /
- * g_something_with_raster_state (asm 0x800663E0..0x80066674).  The DOL
- * keeps type/start/end/color in lbl_8018FF40 and writes the BP fog regs;
- * raster_state(0/1) clears / restores the fog-select field. */
-static int s_fog_type, s_fog_on;
+/* ---- fog ----
+ * The game's fog state lives in the decomp's gxutil.c: it calls GXSetFog when
+ * the parameters change and otherwise switches fog on/off (the fog-select
+ * field of BP register 0xF1) and sets the fog colour (BP 0xF2) by writing the
+ * registers straight into the GX FIFO, decoded by pc_gx_fifo_u8/u32 below.
+ * This keeps the GX register state: type/start/end/colour of the last
+ * GXSetFog and the current fog-select / projection fields. */
+static int s_fog_type, s_fog_fsel, s_fog_ortho, s_fog_flat;
 static float s_fog_start, s_fog_end = 100.0f;
-/* fn_80066674(0) zeroes only the fog-type field of the BP fog register for
- * the shape being drawn (GMA shape flag 0x4 = no fog); the stored type stays.
- * The field is reprogrammed by fn_80066674(1), by raster_state 0->1 and by a
- * GXSetFog that actually runs (g_something_with_fog skips unchanged params). */
-static int s_fog_shape_off;
 static float s_fog_color[4];
 
-void g_something_with_fog(int type, float start, float end) {
-    if (type == 0) {
-        extern void g_something_with_raster_state(int on);
-        g_something_with_raster_state(0);
-        return;
-    }
-    if (s_fog_on && type == s_fog_type && start == s_fog_start && end == s_fog_end)
-        return; /* asm 0x80066414..0x8006644C: unchanged params skip GXSetFog */
-    tex_flush();
-    s_fog_type = type;
-    s_fog_start = start;
-    s_fog_end = end;
-    s_fog_on = 1;
-    s_fog_shape_off = 0;
-}
-
-/* asm 0x80066674: per-shape fog on/off (g_some_GmaSomeStruct_func3 passes
- * !(shape->flags & 4)); a no-op while fog is globally off */
-void fn_80066674(int on) {
-    if (!s_fog_on) return;
-    if ((on == 0) == (s_fog_shape_off != 0)) return;
-    tex_flush();
-    s_fog_shape_off = on == 0;
-}
-
-void fn_80066520(GXColor color) {
-    tex_flush();
-    s_fog_color[0] = color.r / 255.0f;
-    s_fog_color[1] = color.g / 255.0f;
-    s_fog_color[2] = color.b / 255.0f;
+static void fog_set_color_rgb(int r, int g, int b) {
+    s_fog_color[0] = r / 255.0f;
+    s_fog_color[1] = g / 255.0f;
+    s_fog_color[2] = b / 255.0f;
     s_fog_color[3] = 1.0f;
 }
 
-void g_something_with_raster_state(int on) {
-    if ((on != 0) == (s_fog_on != 0)) return;
-    tex_flush();
-    s_fog_on = on != 0;
-    s_fog_shape_off = 0;
-}
-
 void GXSetFog(int type, float startz, float endz, float nearz, float farz, GXColor color) {
-    (void)nearz; (void)farz;
     tex_flush();
     s_fog_type = type;
     s_fog_start = startz;
     s_fog_end = endz;
-    s_fog_on = type != 0;
-    s_fog_shape_off = 0;
-    fn_80066520(color);
+    s_fog_fsel = type & 7;
+    s_fog_ortho = (type >> 3) & 1;
+    /* SDK: endz == startz or farz == nearz programs A = 0, C = 0, i.e. a fog
+     * value of 0 (no fog) whatever the type (gxutil_init does this) */
+    s_fog_flat = endz == startz || farz == nearz;
+    fog_set_color_rgb(color.r, color.g, color.b);
+}
+
+/* BP register writes */
+static void gx_bp_write(uint32_t v) {
+    static int s_logged;
+    switch (v >> 24) {
+    case 0xF1:  /* fog param 3: fog select (bits 21-23), projection (bit 20) */
+        if ((int)((v >> 21) & 7) != s_fog_fsel || (int)((v >> 20) & 1) != s_fog_ortho) {
+            tex_flush();
+            s_fog_fsel = (v >> 21) & 7;
+            s_fog_ortho = (v >> 20) & 1;
+        }
+        break;
+    case 0xF2:  /* fog colour */
+        tex_flush();
+        fog_set_color_rgb((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+        break;
+    default:
+        if (!s_logged) {
+            s_logged = 1;
+            fprintf(stderr, "[gx] unhandled BP write %08x\n", (unsigned)v);
+        }
+        break;
+    }
+}
+
+/* Direct GX FIFO writes (gxutil.c): only BP register loads (0x61 + u32) */
+static int s_fifo_cmd;
+void pc_gx_fifo_u8(uint8_t v) {
+    if (v == 0x61) {
+        s_fifo_cmd = 0x61;
+    } else {
+        static int s_logged;
+        if (!s_logged) {
+            s_logged = 1;
+            fprintf(stderr, "[gx] unhandled FIFO command %02x\n", v);
+        }
+        s_fifo_cmd = 0;
+    }
+}
+void pc_gx_fifo_u32(uint32_t v) {
+    if (s_fifo_cmd == 0x61)
+        gx_bp_write(v);
+    s_fifo_cmd = 0;
 }
 
 /* ---- per-flush constants ---- */
@@ -2933,8 +2940,8 @@ static void tex_ext_build(GxCore* gl) {
         s_dc.tg2[2] = q1mask;
     }
     /* fog is a perspective-only effect here (ortho fog bit 3 unsupported) */
-    if (s_fog_on && !s_fog_shape_off && s_fog_type != 0 && !(s_fog_type & 8) && gl->projection_type == 0) {
-        s_dc.fog[0] = (float)s_fog_type; s_dc.fog[1] = s_fog_start;
+    if (s_fog_fsel != 0 && !s_fog_flat && !s_fog_ortho && gl->projection_type == 0) {
+        s_dc.fog[0] = (float)s_fog_fsel; s_dc.fog[1] = s_fog_start;
         s_dc.fog[2] = s_fog_end; s_dc.fog[3] = 0.0f;
     } else {
         s_dc.fog[0] = s_dc.fog[1] = s_dc.fog[2] = s_dc.fog[3] = 0.0f;
@@ -2992,15 +2999,9 @@ static uint32_t s_cp_fmt = 4;
 void GXSetTexCopySrc(uint16_t left, uint16_t top, uint16_t wd, uint16_t ht) {
     s_cp_l = left; s_cp_t = top; s_cp_w = wd; s_cp_h = ht;
 }
-void GXSetTexCopySrc_cached(uint16_t left, uint16_t top, uint16_t wd, uint16_t ht) {
-    GXSetTexCopySrc(left, top, wd, ht);
-}
 void GXSetTexCopyDst(uint16_t wd, uint16_t ht, uint32_t fmt, uint8_t mipmap) {
     (void)mipmap; /* dst size already says it; resampling covers the 2x box */
     s_cp_dw = wd; s_cp_dh = ht; s_cp_fmt = fmt;
-}
-void GXSetTexCopyDst_cached(uint16_t wd, uint16_t ht, uint32_t fmt, uint8_t mipmap) {
-    GXSetTexCopyDst(wd, ht, fmt, mipmap);
 }
 
 #define TEXCOPY_MAX 64

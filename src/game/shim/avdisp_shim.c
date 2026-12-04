@@ -78,20 +78,15 @@ struct GMATevLayer
     /*0x06*/ s8 lodBias;
     /*0x07*/ u8 maxAniso;
     /*0x08*/ GXTexObj * DPTR texObj;  /* 4-byte slot on x64 */
-    /*0x0C*/ u8 fillerC[0x10 - 0x0C];
+    /*0x0C*/ u8 unkC;
+    /*0x0D*/ u8 texGroup;          /* fn_80066C98 */
+    /*0x0E*/ u8 fillerE[0x10 - 0x0E];
     /*0x10*/ u8 blendMode[4];      /* big-endian u32, not swapped on load:
                                     * bits 0-3 (byte 0x13 low nibble) TEV
                                     * color mode, bits 4-7 alpha mode */
     /*0x14*/ void * DPTR imageData;      /* tpl->fileData + imageOffset */
     /*0x18*/ u8 filler18[0x20 - 0x18];
 };  /* size = 0x20 */
-
-/* GMATevLayer flags used by g_init_gma_texture (ref smb-decomp gma.h) */
-#define TEV_LAYER_WRAP_S_SHIFT 2      /* (flags >> 2) & 3: 1 REPEAT 2 MIRROR */
-#define TEV_LAYER_WRAP_T_SHIFT 4
-#define TEV_LAYER_FLAG_EDGE_LOD  (1 << 6)
-#define TEV_LAYER_MAX_LOD_SHIFT  7    /* (flags >> 7) & 0xF, 0xF = auto */
-#define TEV_LAYER_FLAG_MAGFILT_NEAR (1 << 11)
 
 /* ---- draw state ------------------------------------------------------ */
 
@@ -306,27 +301,7 @@ static void stitch_bind_shape_mtxs(const u8 *mtxIndices)
         }
 }
 
-/* ---- texture init (asm 0x80065E90 g_init_gma_texture; SMB1 ref
- *      init_tev_layer_texobj, avdisp.c:969) ---------------------------- */
-
-static int count_bits16(u32 v)
-{
-    int n = 0;
-    while (v != 0) {
-        n += v & 1;
-        v >>= 1;
-    }
-    return n;
-}
-
-static int decode_wrap(u32 field)   /* 0 CLAMP, 1 REPEAT, 2 MIRROR */
-{
-    if (field == 2)
-        return 2;                   /* GX_MIRROR */
-    if (field == 1)
-        return 1;                   /* GX_REPEAT */
-    return 0;                       /* GX_CLAMP */
-}
+/* ---- texture init: g_init_gma_texture is the decomp's src/dol/avload.c */
 
 /* DOL 0x80066C40: set the TEV colour (low nibble) and alpha (high nibble)
  * blend modes of the model's layers using texture `texIdx` (layer byte 0xD);
@@ -347,66 +322,7 @@ void fn_80066C40(struct GMAModel *model, int texIdx, int colorMode, int alphaMod
 }
 
 void g_init_gma_texture(struct GMATevLayer *layer,
-                        struct TPLTextureHeader *texHeader, struct TPL *tpl)
-{
-    u8 *image = tpl->fileData + texHeader->imageOffset;
-    u32 flags = layer->flags;
-    int wrapS, wrapT, maxMips, lod, fmt;
-    u16 v;
-
-    /* asm: format & 0x100 -> "cannot initialize" report, NULL texObj */
-    if (texHeader->format & 0x100) {
-        OSReport("avdisp: tex format %08x not initializable\n",
-                 (unsigned)texHeader->format);
-        layer->texObj = 0;
-        return;
-    }
-
-    wrapS = decode_wrap((flags >> TEV_LAYER_WRAP_S_SHIFT) & 3);
-    wrapT = decode_wrap((flags >> TEV_LAYER_WRAP_T_SHIFT) & 3);
-
-    /* mip capability: both dimensions must be powers of two */
-    if (count_bits16(texHeader->width) > 1 || count_bits16(texHeader->height) > 1) {
-        maxMips = 0;
-    } else {
-        v = (texHeader->width < texHeader->height) ? texHeader->width
-                                                   : texHeader->height;
-        maxMips = 0;
-        while (v > 4) {
-            v >>= 1;
-            maxMips++;
-        }
-    }
-
-    lod = (flags >> TEV_LAYER_MAX_LOD_SHIFT) & 0xF;
-    if (maxMips == 0 && (wrapS != 0 || wrapT != 0))
-        wrapS = wrapT = 0;          /* asm: OSReport + clamp both */
-    if (lod == 0xF)
-        lod = maxMips;              /* 0xF = "auto" */
-    if (texHeader->unkC < lod)
-        lod = texHeader->unkC;      /* asm clamps against texHeader+0xC */
-
-    fmt = texHeader->format & 0x1F;
-    if ((fmt == 0x0 || fmt == 0xE) && lod != 0)
-        lod--;                      /* I4 / CMPR lose one mip level */
-
-    GXInitTexObj(layer->texObj, image, texHeader->width, texHeader->height,
-                 fmt, wrapS, wrapT, lod != 0);
-    layer->imageData = image;       /* asm: stw r29, 0x14(r31) */
-    {   /* SMB1 ref avdisp.c:1027-1052 */
-        extern void GXInitTexObjLOD(GXTexObj *, int, int, float, float, float, u8, u8, int);
-        int mipped = lod != 0, minFilt, magFilt;
-        if (flags & (1 << 11)) {            /* GMA_TEV_LAYER_FLAG_MAGFILT_NEAR */
-            magFilt = 0;                    /* GX_NEAR */
-            minFilt = mipped ? 4 : 2;       /* NEAR_MIP_LIN : NEAR_MIP_NEAR */
-        } else {
-            magFilt = 1;                    /* GX_LINEAR */
-            minFilt = mipped ? 5 : 3;       /* LIN_MIP_LIN : LIN_MIP_NEAR */
-        }
-        GXInitTexObjLOD(layer->texObj, minFilt, magFilt, 0.0f, (float)lod,
-                        layer->lodBias / 10.0f, 0, (flags & (1 << 6)) != 0, layer->maxAniso);
-    }
-}
+                        struct TPLTextureHeader *texHeader, struct TPL *tpl);
 
 /* ---- model/material init (asm 0x8006A9C8 g_init_gma_model_materials;
  *      SMB1 ref init_model, avdisp.c:1064) ---------------------------- */
@@ -500,6 +416,28 @@ GXTexObj *g_init_gma_model_materials(struct GMAModel *model, struct TPL *tpl,
     return ret;
 }
 
+/* fn_80066C98: the decomp's avdisp.c function (copied until avdisp.c is
+ * compiled for the port): replaces the image of every layer of the given
+ * texture group (NULL: back to the original).  ape.c uses it for the
+ * alternate monkey colours (*_rep.tpl, ape colorIndex != 0). */
+void fn_80066C98(struct GMAModel *model, u8 texGroup, void *image)
+{
+    extern void GXInitTexObjData(GXTexObj *obj, void *image);
+    struct GMATevLayer *tevLayers = (struct GMATevLayer *)((u8 *)model + 0x40);
+    int i;
+
+    for (i = 0; i < model->tevLayerCount; i++)
+    {
+        if (texGroup == tevLayers[i].texGroup)
+        {
+            if (image != NULL)
+                GXInitTexObjData(tevLayers[i].texObj, image);
+            else
+                GXInitTexObjData(tevLayers[i].texObj, tevLayers[i].imageData);
+        }
+    }
+}
+
 /* asm 0x80069964: return the s16 bone-parent index table of a SKIN model
  * (mtxCount entries at preheader + [preheader+0x10]); bg_lava uses it to
  * chain fountain vertices. NULL for non-SKIN models. */
@@ -574,10 +512,9 @@ static void emit_color(u32 r, u32 g, u32 b, u32 a)
  * bits 1-8 GX_VA_TEX0..7MTXIDX (u8 each when direct), bit 9 GX_VA_POS,
  * bit 10 GX_VA_NRM, bit 11 GX_VA_CLR0, bit 12 GX_VA_CLR1 (RGBA8),
  * bits 13-20 GX_VA_TEX0..TEX7. */
-extern void GXSetChanCtrl(int chan, u8 enable, int ambSrc, int matSrc,
-                          u32 lightMask, int diffFn, int attnFn);
+extern void opti_GXSetChanCtrl(int chan, u8 enable, int ambSrc, int matSrc,
+                               u32 lightMask, int diffFn, int attnFn);
 extern void g_GXSetTevOrder_wrapper(int stage, int coord, int map, int color);
-extern void GXSetTevOp(int stage, int mode);
 extern void GXSetNumTevStages_cached(u8 n);
 
 /* Set while the current shape's material samples GX_TG_TEX1/
@@ -732,7 +669,7 @@ static void parse_disp_list(const u8 *dl, u32 size, u32 vtxAttrs,
  * avdisp custom texture matrix (g_something_with_texture_scroll_3 =
  * SMB1 avdisp_set_custom_tex_mtx; NULL disables). */
 extern int gx_tex_gxfx_active(void);
-extern void GXSetTexCoordGen2(int dst, int func, int src, int mtx, int normalize, int postMtx);
+extern void GXSetTexCoordGen2_cached(int dst, int func, int src, u32 mtx, u8 normalize, u32 postMtx);
 extern void GXLoadTexMtxImm(const Mtx mtx, int id, int type);
 static void *s_custom_material_cb;
 static Mtx s_custom_tex_mtx;
@@ -807,8 +744,7 @@ static u32 s_avdisp_flag_320; /* lbl_80199320 (TEV material callback), below */
  * it is 0 and the stage indices match the last call, so it must be 1 for
  * the first shape of each model, whose GX state another model overwrote. */
 static int s_material_first;
-extern void GXSetTexCoordGen(int dst, int func, int src, int mtx);
-extern void GXSetNumTexGens(u8 n);
+extern void GXSetNumTexGens_cached(u8 n);
 extern void GXSetTevColor(int id, GXColor color);
 
 /* per-model material state (SMB1 s_materialCache.modelDir_rt_view, unk44,
@@ -1100,7 +1036,7 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
 
     if (shape->flags & 1u) {                        /* SHAPE_FLAG_UNLIT */
         if (vc) {
-            GXSetChanCtrl(4 /* GX_COLOR0A0 */, 0, 1, 1, 0, 0, 2);
+            opti_GXSetChanCtrl(4 /* GX_COLOR0A0 */, 0, 1, 1, 0, 0, 2);
         } else {
             /* before the other GXFX setters: GXSetTevColor also toggles
              * the backend's 2D UI TEV mode, which they then clear */
@@ -1121,8 +1057,8 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
             amb.b = unit_to_u8(s_ambient[2]);
         }
         amb.a = 255;
-        GXSetChanCtrl(2 /* GX_ALPHA0 */, 0, 0, vc, 0, 0, 2);
-        GXSetChanCtrl(0 /* GX_COLOR0 */, 1, 0, vc, s_lightMask, 2 /* CLAMP */,
+        opti_GXSetChanCtrl(2 /* GX_ALPHA0 */, 0, 0, vc, 0, 0, 2);
+        opti_GXSetChanCtrl(0 /* GX_COLOR0 */, 1, 0, vc, s_lightMask, 2 /* CLAMP */,
                       s_lightAttnFn);
         GXSetChanMatColor(4 /* GX_COLOR0A0 */, mat);
         GXSetChanAmbColor(4, amb);
@@ -1160,7 +1096,7 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
                                    TEV_LAYER_WORLD_SPECULAR2);
             GXLoadTexObj_cached(layer->texObj, tev.texMapId);
             if (type == 0) {                        /* diffuse */
-                GXSetTexCoordGen(tev.texCoordId, 1, texGenSrc, layerMtx);
+                GXSetTexCoordGen2_cached(tev.texCoordId, 1, texGenSrc, layerMtx, 0, 125 /* GX_PTIDENTITY */);
                 build_diffuse_layer(&tev, layer, colorIn, alphaIn);
             } else if (type & TEV_LAYER_ALPHA_BLEND) {
                 int cin[4] = { 15, 15, 15, colorIn }, ain[4] = { 7, 4, alphaIn, 7 };
@@ -1175,7 +1111,7 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
                 } else {
                     GXSetTevSwapMode_cached(tev.tevStage, 0, 1);
                 }
-                GXSetTexCoordGen(tev.texCoordId, 1, texGenSrc, layerMtx);
+                GXSetTexCoordGen2_cached(tev.texCoordId, 1, texGenSrc, layerMtx, 0, 125 /* GX_PTIDENTITY */);
                 tev_stage_simple(tev.tevStage, tev.texCoordId, tev.texMapId,
                                  cin, ain, 0);
                 tev.tevStage++;
@@ -1183,7 +1119,7 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
             } else if (type & TEV_LAYER_TYPE3) {
                 int cin[4] = { 15, 15, 15, colorIn }, ain[4] = { 7, 7, 7, alphaIn };
 
-                GXSetTexCoordGen(tev.texCoordId, 1, texGenSrc, layerMtx);
+                GXSetTexCoordGen2_cached(tev.texCoordId, 1, texGenSrc, layerMtx, 0, 125 /* GX_PTIDENTITY */);
                 tev_stage_simple(tev.tevStage, tev.texCoordId, tev.texMapId,
                                  cin, ain, 0);
                 tev.unk20 = 1;
@@ -1198,7 +1134,7 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
                  * layer's byte +0x0C when the layer has flag 0x100000; not
                  * the shape's specular colour (that is SMB1, and SMB2's
                  * world-specular layer below). */
-                u8 ki = (layer->flags & 0x100000u) ? layer->fillerC[0] : 0x80;
+                u8 ki = (layer->flags & 0x100000u) ? layer->unkC : 0x80;
                 GXColor k;
 
                 k.r = k.g = k.b = k.a = ki;
@@ -1209,7 +1145,7 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
                     s_ptTexMtx0Loaded = 1;
                 }
                 GXSetTevKColorSel_cached(tev.tevStage, 0x0C /* K0 */);
-                GXSetTexCoordGen2(tev.texCoordId, 0 /* MTX3x4 */, 1 /* NRM */,
+                GXSetTexCoordGen2_cached(tev.texCoordId, 0 /* MTX3x4 */, 1 /* NRM */,
                                   30, 1, 64 /* GX_PTTEXMTX0 */);
                 tev_stage_simple(tev.tevStage, tev.texCoordId, tev.texMapId,
                                  cin, ain, 0);
@@ -1240,10 +1176,10 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
                     s_ptTexMtx12Loaded = 1;
                 }
                 GXSetTevKColorSel_cached(tev.tevStage, 0x0D /* K1 */);
-                GXSetTexCoordGen2(tev.texCoordId, 0, 1, 30, 1, 70 /* PTTEXMTX2 */);
+                GXSetTexCoordGen2_cached(tev.texCoordId, 0, 1, 30, 1, 70 /* PTTEXMTX2 */);
                 tev_stage_simple(tev.tevStage, tev.texCoordId, 0, cinA, ainA,
                                  3 /* GX_TEVREG2 */);
-                GXSetTexCoordGen2(tev.texCoordId + 1, 0, 1, 30, 1, 67 /* PTTEXMTX1 */);
+                GXSetTexCoordGen2_cached(tev.texCoordId + 1, 0, 1, 30, 1, 67 /* PTTEXMTX1 */);
                 tev_stage_simple(tev.tevStage + 1, tev.texCoordId + 1,
                                  tev.texMapId, cinB, ainB, 0);
                 tev.tevStage += 2;
@@ -1298,10 +1234,10 @@ static void build_tev_material(struct GMAModel *model, struct GMAShape *shape)
     }
     GXSetNumTevStages_cached((u8)tev.tevStage);
     {   /* indirect stages appended by the material callback (water warp) */
-        extern void GXSetNumIndStages(u8 n);
-        GXSetNumIndStages((u8)tev.tevIndStage);
+        extern void GXSetNumIndStages_cached(u8 n);
+        GXSetNumIndStages_cached((u8)tev.tevIndStage);
     }
-    GXSetNumTexGens((u8)tev.texCoordId);
+    GXSetNumTexGens_cached((u8)tev.texCoordId);
     s_post_in_tev = 1;
     s_material_first = 0;
 }
@@ -1366,15 +1302,14 @@ static int bind_shape_material(struct GMAModel *model, struct GMAShape *shape,
      * the previous draw's texgen/texmtx (e.g. a shadow projection). */
     {
         extern void GXLoadTexMtxImm(const Mtx mtx, int id, int type);
-        extern void GXSetTexCoordGen(int dst, int func, int src, int mtx);
         static const Mtx s_avdispIdentityTexMtx = {
             {1.0f, 0.0f, 0.0f, 0.0f},
             {0.0f, 1.0f, 0.0f, 0.0f},
             {0.0f, 0.0f, 1.0f, 0.0f},
         };
         GXLoadTexMtxImm(s_avdispIdentityTexMtx, 36 /* GX_TEXMTX2 */, 1 /* GX_MTX3x4 */);
-        GXSetTexCoordGen(0 /* GX_TEXCOORD0 */, 1 /* GX_TG_MTX2x4 */,
-                         4 /* GX_TG_TEX0 */, 36 /* GX_TEXMTX2 */);
+        GXSetTexCoordGen2_cached(0 /* GX_TEXCOORD0 */, 1 /* GX_TG_MTX2x4 */,
+                         4 /* GX_TG_TEX0 */, 36 /* GX_TEXMTX2 */, 0, 125 /* GX_PTIDENTITY */);
     }
     /* ---- end avdisp texcoord/material state ---- */
     /* TEXMTX2 = custom texture matrix (texture scroll,
@@ -1387,8 +1322,8 @@ static int bind_shape_material(struct GMAModel *model, struct GMAShape *shape,
     /* asm 0x80067838 (g_some_GmaSomeStruct_func3): GMA shape flag 0x4 =
      * drawn without fog (e.g. the boat race sky dome MOT_FAROBJ) */
     {
-        extern void fn_80066674(int on);
-        fn_80066674(!(shape->flags & (1u << 2)));
+        extern void fog_enable_for_shape(int enable);   /* gxutil.c */
+        fog_enable_for_shape(!(shape->flags & (1u << 2)));
     }
     build_tev_material(model, shape);
 
@@ -1810,7 +1745,7 @@ static void draw_model(struct GMAModel *model, int drawOpaque,
         gx_set_multi_texcoord(0);
     }
     if (s_texgen_touched) {   /* don't leak TEXMTX2 to later draws */
-        GXSetTexCoordGen2(0, 1, 4, 60 /* GX_IDENTITY */, 0, 125);
+        GXSetTexCoordGen2_cached(0, 1, 4, 60 /* GX_IDENTITY */, 0, 125);
         s_texgen_touched = 0;
     }
 
@@ -1882,16 +1817,24 @@ void fn_80069AD0(u32 on) { s_avdisp_mode_374 = on ? 3 : 0; }
  * GC: clears the cached GX settings, resets the post colors, the custom
  * material callback (lbl_80199370), the draw mode (lbl_80199374) and the
  * matrix pool pointers (fn_80069564), then resets the heap/DVD function
- * pointer tables.  On PC only the avdisp-local state exists; the GX
- * caches live in the backend and the function-pointer tables are set
- * right after by the caller (avdisp_wrap.c g_init_something_with_heaps). */
+ * pointer tables.  Called by the DOL init (main.c on PC) and by
+ * avdisp_wrap.c g_init_something_with_heaps. */
 void fn_800694F4(void)
 {
+    extern int g_clear_prev_GX_settings_something1(void);
+
+    g_clear_prev_GX_settings_something1();   /* gxcache.c */
     avdisp_set_post_mult_color(1.0f, 1.0f, 1.0f, 1.0f);
     avdisp_set_post_add_color(0.0f, 0.0f, 0.0f, 0.0f);
     s_custom_material_cb = 0;
     s_avdisp_mode_374 = 0;
     mtx_slot_reset();
+    {   /* avsystem's file/heap function pointers -> avload's defaults */
+        extern void reset_heap_alloc_func_ptrs(void);
+        extern void g_set_some_dvd_func_ptrs(void);
+        reset_heap_alloc_func_ptrs();
+        g_set_some_dvd_func_ptrs();
+    }
 }
 
 static void *s_custom_material_cb_peek(void) { return s_custom_material_cb; }

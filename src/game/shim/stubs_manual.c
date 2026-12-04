@@ -60,6 +60,11 @@ int lbl_80198B38 = 60;
 float lbl_80198B34 = 60.0f;
 int lbl_80198B3C = 0;
 
+/* __GXData, the SDK's GX state block (`gx`): the decomp's gxutil.c clears
+ * its bpSentNot after writing BP registers directly */
+static uint32_t s_gx_data[0x600 / 4];
+void *gx = s_gx_data;
+
 /* DOL .sdata constant 0x80198AC0 (bits 0x7FFFFFFF, a NaN): skeleton.c's
  * inlined MSL sqrt returns it for a negative argument (was a zeroed stub) */
 unsigned int lbl_80198AC0 = 0x7FFFFFFFu;
