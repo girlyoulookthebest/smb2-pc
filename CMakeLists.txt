@@ -230,6 +230,7 @@ if(SMB2_GAME)
         ${SMB2_DECOMP_DIR}/src/dol/gxcache.c
         ${SMB2_DECOMP_DIR}/src/dol/gxutil.c
         ${SMB2_DECOMP_DIR}/src/dol/avload.c
+        ${SMB2_DECOMP_DIR}/src/dol/avdisp.c
     )
     if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
         message(FATAL_ERROR "The 64-bit game build needs clang (__ptr32 DPTR fields, "

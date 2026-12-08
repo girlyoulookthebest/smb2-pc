@@ -13,7 +13,7 @@ General rules:
 
 - Only fields the CPU reads as 16/32-bit values are swapped. Strings, byte
   fields and GX display lists stay as they are on disc; the display-list
-  interpreter (`avdisp_shim.c`) decodes big-endian explicitly. Texel data in
+  interpreter (gx_core's command processor) decodes big-endian like the GX hardware. Texel data in
   TPLs also stays raw and is decoded by the renderer.
 - A swap must run exactly once per byte. Where data can be shared (GMA
   archives aliasing models, stagedef arrays that are sub-ranges of other
@@ -24,13 +24,13 @@ General rules:
 
 ## GMA archives
 
-All GMA loads go through the avload module, which is asm-only in the decomp
-(g_load_raw_gma 0x80065984, g_load_gma 0x80065AA8, g_init_gma 0x8006A8DC,
-g_init_gma_model_materials 0x8006A9C8). `endian_gma.c` provides PC versions of
-these entry points, mirrored from the asm, and runs `pc_swap_gma` after the
-file is loaded and before the offset->pointer fixup.
+All GMA loads go through the decomp's `src/dol/avload.c` (g_load_raw_gma,
+g_load_gma), which calls `pc_swap_gma` / `pc_swap_gma_model` right after the
+read and before the offset->pointer fixup (g_init_gma). The exact list of what
+is native and what stays big-endian after load is the byte-order contract at
+the top of `endian_gma.c`.
 
-Layout (decomp `include/avdisp.h`, ref smb-decomp `src/gma.h`):
+Layout (decomp `include/gma.h`):
 
 ```
 archive   u32 numModels; u32 modelsBaseOff;
@@ -43,7 +43,8 @@ GCMF      0x40 header: u32 magic "GCMF"; u32 flags; Vec center; f32 radius;
           u8 mtxCount, pad; u32 headerSize; @0x24 texObjs (runtime only);
           u8 mtxIndexes[8]
 tev layer 0x20 each at +0x40: u32 flags; u16 texIndex; s8 lodBias;
-          u8 maxAniso; @0x08 texObj (runtime only)
+          u8 maxAniso; @0x08 texObj (runtime only); u8 @0x0C/0x0D;
+          @0x10 u32 combine modes (swapped); @0x14 imagePtr (runtime only)
 matrices  mtxCount * Mtx (12 f32) after the tev layers: STITCHING bone
           matrices, or SKIN bind matrices used by draw_poly(model, NULL)
 shapes    at model + headerSize, opaque + translucent of them:
@@ -55,7 +56,8 @@ shapes    at model + headerSize, opaque + translucent of them:
 SKIN/EFFECTIVE (deformable) models instead have a 0x20 pre-header of u32
 offsets at model + headerSize (@0x1C is overwritten with model->flags at load;
 @0x08/@0x0C point at the CPU-read vertex and index data), followed by flat
-0x60-stride shape headers without inline display lists. The vertex, index and
-skin-source layouts are documented in `avdisp_shim.c` (deformable models).
-The 16-bit (GCMF_16BIT) payload is never written by the CPU, so it stays
-big-endian and the draw path decodes it explicitly.
+0x60-stride shape headers without inline display lists (struct
+GMADeformHeader). Their payload is read by the CPU and is swapped to native:
+f32 models' u32 index streams, f32 vertex words and SKIN source entries;
+GCMF_16BIT models' u16 index streams and the 12 s16 of each 0x20-byte vertex
+(the RGBA8 colours stay bytes).

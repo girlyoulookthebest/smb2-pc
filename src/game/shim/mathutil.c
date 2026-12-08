@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "mathutil.h"
+#include "pc_locked_cache.h"
 
 /* ------------------------------------------------------------------ */
 /* State: mtxA/mtxB backing storage and the matrix stack.             */
@@ -32,8 +33,12 @@ void mtx_from_identity(Mtx mtx);
 
 #define MTX_STACK_DEPTH 32
 
-static struct MathutilData mathutil_data;
-static Mtx mtx_stack[MTX_STACK_DEPTH];
+/* As on GC, mtxA/mtxB live at the start of the locked cache (avdisp.c
+ * writes mtxA through LOCKED_CACHE too) and the matrix stack in its blocks
+ * 5-6 (pc_locked_cache.h). */
+#define mathutil_data (*(struct MathutilData *)(pc_locked_cache + PC_LC_MATHUTIL))
+#define mtx_stack ((Mtx *)(pc_locked_cache + PC_LC_MTX_STACK))
+_Static_assert(MTX_STACK_DEPTH == PC_LC_MTX_DEPTH, "GC stack depth");
 static Mtx *mtx_stack_ptr = &mtx_stack[MTX_STACK_DEPTH];  /* grows downward */
 
 /* The decomp's REL code accesses the current matrix as mtxa->mtxA. */
@@ -404,9 +409,10 @@ void mtx_from_identity(Mtx mtx)
             mtx[row][col] = (row == col) ? 1.0f : 0.0f;
 }
 
-/* result = a * b (row-major affine concatenation; a's translation applies
- * last).  Safe when result aliases a and/or b. */
-static void mtx_mult(const Mtx a, const Mtx b, Mtx result)
+/* DOL mtx_mult: result = a * b (row-major affine concatenation; a's
+ * translation applies last).  Safe when result aliases a and/or b.  Also
+ * called by the decomp's avdisp.c (stitching matrices). */
+void mtx_mult(const Mtx a, const Mtx b, Mtx result)
 {
     Mtx tmp;
     int row, col;
@@ -1138,6 +1144,23 @@ void g_math_unk9_smth_w_quats(Quat *out, Vec *axis, float angle)
         out->z = axis->z * scale;
         out->w = (float)cos(half);
     }
+}
+
+/* DOL 0x80064084: mtxA = the rotation looking from `eye` toward `target`
+ * without roll (pitch and yaw quantised to s16 angles, as the asm does), then
+ * translated by -eye.  avdisp.c builds its view specular sphere map with it. */
+void g_math_unk12(Vec *eye, Vec *target)
+{
+    float dx = eye->x - target->x;
+    float dz = eye->z - target->z;
+    float dy = eye->y - target->y;
+    s16 rotX = math_atan2(dy, math_sqrt(dz * dz + dx * dx));
+    s16 rotY = math_atan2(dx, dz);
+
+    mtxa_from_identity();
+    mtxa_rotate_x(-rotX);
+    mtxa_rotate_y(-rotY);
+    mtxa_translate_neg(eye);
 }
 
 /* Builds a "look at" view matrix in mtxA: camera at `eye`, -Z axis pointing

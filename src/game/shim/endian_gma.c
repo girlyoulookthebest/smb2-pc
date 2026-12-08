@@ -1,9 +1,30 @@
 /* Byte swap and PC loader for GMA model archives (big-endian disc data).
- * The decomp's avload module is asm-only, so this file implements its GMA
- * entry points (mirrored from the asm) and swaps each archive after it is
- * loaded and before the offset->pointer fixup.  Display lists and name
- * strings are not swapped.  Layout: see docs/endian.md, GMA archives. */
+ * pc_swap_gma / pc_swap_gma_model run right after the read (avload.c
+ * g_load_gma / g_load_raw_gma), before the offset->pointer fixup in
+ * g_init_gma.  Layout: decomp include/gma.h, docs/avdisp.md section 2,
+ * docs/endian.md (GMA archives).
+ *
+ * Byte-order contract after load (what the C renderer -- the decomp's
+ * avdisp.c, the shim meanwhile -- and the REL code may assume):
+ *   native: archive header and model entry table; GMAModel header
+ *     (magic reads as native 'GCMF' = 0x47434D46); GMATevLayer flags,
+ *     texIndex and the combine-mode word unk10 (@0x10); the stitching / SKIN
+ *     bind matrices after the layers; every GMAShape header (flags,
+ *     tevLayerIdxs, vtxAttrs, dispListSizes, origin, blendFactors);
+ *     GMAExtraDispLists sizes; for deformable models (SKIN / EFFECTIVE) the
+ *     GMADeformHeader, the SKIN bone parent table (s16), and the payload:
+ *       f32 models: u32 index streams, f32 vertex words @0x00-0x2F,
+ *         SKIN source entries (f32 pos/nrm/weight, u16 matrix slot);
+ *       GCMF_16BIT models: u16 index streams, the 12 s16 of each 0x20-byte
+ *         vertex @0x00-0x17.
+ *   bytes (no order): shape colours (RGBA8), u8 fields, mtxIndices, vertex
+ *     colours (RGBA8 @0x30 f32 / @0x18 16-bit), name strings.
+ *   big-endian: static display lists (shape + 0x60 and the extra lists):
+ *     they go to the GX command parser, which reads them like the hardware.
+ * Runtime pointer slots (texObjs, texObj, imagePtr, dlRecordPtr, recorded
+ * display lists) are written by the game, not swapped. */
 #include "shim.h"
+#include "gma.h"  /* struct GMA, GMAModelEntry, TPL */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -20,10 +41,7 @@ static u32 sw32(void *p)
 
 #define GCMF_MAGIC_NATIVE 0x47434D46u /* "GCMF" as a host-endian u32 */
 
-/* GMAModel flags (ref smb-decomp gma.h) */
-#define GCMF_STITCHING 0x04
-#define GCMF_SKIN      0x08
-#define GCMF_EFFECTIVE 0x10
+/* GMAModel flags GCMF_*: gma.h */
 
 /* Swap one 0x60 GMAShape header in place.  GXColor fields (@0x04/08/0C)
  * and the u8 fields/mtxIndices stay as bytes. */
@@ -84,8 +102,9 @@ void pc_swap_gma_model(void *modelData)
         u8 *lyr = m + 0x40 + i * 0x20;
         BSWAP32(lyr + 0x0);                 /* flags */
         BSWAP16(lyr + 0x4);                 /* texIndex */
-        /* @0x6 lodBias / @0x7 maxAniso are bytes, @0x8 is the runtime
-         * texObj pointer, rest is filler */
+        BSWAP32(lyr + 0x10);                /* unk10: combine modes */
+        /* @0x6 lodBias / @0x7 maxAniso / @0xC / @0xD are bytes, @0x8 and
+         * @0x14 are runtime pointers, rest is filler */
     }
 
     /* model matrices between the tev layers and the shapes: STITCHING
@@ -107,7 +126,7 @@ void pc_swap_gma_model(void *modelData)
          * (offsets relative to the pre-header):
          *   @0x00 vertex count   @0x04 skin source stream offset
          *   @0x08 vertex array offset   @0x0C indexed stream offset
-         * See avdisp_shim.c for the payload layouts (from the GC asm
+         * See decomp docs/avdisp.md section 2 for the payload layouts (from the GC asm
          * fn_8006A3D8 / fn_8006A498 / g_avdisp_smth_with_transforms). */
         u8 *ph = m + headerSize;
         u8 *sp;
@@ -142,10 +161,55 @@ void pc_swap_gma_model(void *modelData)
                     BSWAP16(ph + parentOff + i * 2);
         }
 
-        if (flags & 0x01 /* GCMF_16BIT */) {
-            /* 16-bit payload (u16 stream entries, s16 vertices): nothing
-             * CPU-writes it, so it stays big-endian and the draw path
-             * (avdisp_shim.c emit_indexed_s16) decodes it explicitly. */
+        if (flags & GCMF_16BIT) {
+            /* 16-bit payload, read by the CPU as native u16/s16
+             * (write_strips_s16, fn_800698C0):
+             * 1) u16 index streams { count, count x vertex byte offset } */
+            total = 0;
+            sp = ph + 0x20;
+            for (i = 0; i < shapeCount; i++, sp += 0x60) {
+                if (sp[0x13] & 0x1)
+                    total += *(u32 *)(sp + 0x28);
+                if (sp[0x13] & 0x2)
+                    total += *(u32 *)(sp + 0x2C);
+            }
+            if (total > (16u << 20) / 2) {
+                fprintf(stderr, "pc_swap_gma: suspicious 16-bit deformable "
+                        "stream size %u\n", total);
+                return;
+            }
+            for (j = 0; j < total; j++)
+                BSWAP16(ph + streamOff + j * 2);
+            maxOff = 0;
+            j = 0;
+            while (j < total) {
+                u32 cnt = *(u16 *)(ph + streamOff + j * 2);
+                u32 k;
+
+                j++;
+                if (cnt == 0 || cnt > total - j) {
+                    fprintf(stderr, "pc_swap_gma: bad 16-bit deformable "
+                            "strip count %u\n", cnt);
+                    break;
+                }
+                for (k = 0; k < cnt; k++, j++) {
+                    u32 off = *(u16 *)(ph + streamOff + j * 2);
+
+                    if (off > maxOff)
+                        maxOff = off;
+                }
+            }
+            /* 2) vertices, stride 0x20 (race2 indexes them << 5): 12 s16
+             * (pos @0x00, nrm @0x06, tex0-2 @0x0C/0x10/0x14); RGBA8 @0x18
+             * and @0x1C-0x1F are bytes.  Every indexed vertex plus the
+             * vtxCount fn_800698C0's users (race2) walk. */
+            nVtx = (total != 0) ? maxOff / 0x20 + 1 : 0;
+            if (vtxCount > nVtx &&
+                (streamOff < vtxOff || vtxOff + vtxCount * 0x20 <= streamOff))
+                nVtx = vtxCount;
+            for (i = 0; i < nVtx; i++)
+                for (j = 0; j < 12; j++)
+                    BSWAP16(ph + vtxOff + i * 0x20 + j * 2);
             return;
         }
 
@@ -293,64 +357,13 @@ void pc_swap_gma(void *gmaFileData)
     }
 }
 
-/* ---- g_init_gma (avdisp.c 0x8006A8DC; the port's stand-in until avdisp.c
- * is compiled).  The loaders (g_load_gma, g_load_tpl, g_load_raw_gma and the
- * free functions) are the decomp's src/dol/avload.c, which swaps the file
- * right after the read (pc_swap_gma / pc_swap_tpl / pc_swap_gma_model). */
+/* g_init_gma / g_init_gma_model_materials are the decomp's src/dol/avdisp.c;
+ * the loaders (g_load_gma, g_load_tpl, g_load_raw_gma and the free functions)
+ * are src/dol/avload.c, which swaps the file right after the read
+ * (pc_swap_gma / pc_swap_tpl / pc_swap_gma_model). */
 
-struct PcGMA                                    /* struct GMA, avdisp.h */
-{
-    u32 numModels;                              /* DPTR: same 0x10 layout */
-    u8 * DPTR modelsBase;                       /* on x64 (docs/x64.md) */
-    u8 * DPTR modelEntries;                     /* { model ptr; name ptr } */
-    char * DPTR namesBase;
-    u32 flags;                                  /* bit 0: don't free */
-};
-
-struct PcGMAEntry
-{
-    u8 * DPTR model;
-    char * DPTR name;
-};
-
-void g_init_gma_model_materials(void *model, void *tpl, void *texObjs)
-    __attribute__((weak));
-__attribute__((weak)) void g_init_gma_model_materials(void *model, void *tpl,
-                                                      void *texObjs)
-{
-    (void)model; (void)tpl; (void)texObjs;
-    shim_log_once("g_init_gma_model_materials");
-}
-
-static char s_invalidModelName[] = "invalid_model";
-
-/* asm 0x8006A8DC: the single offset->pointer fixup for a GMA archive */
-void g_init_gma(struct PcGMA *gma, u8 *fileData, void *tpl)
-{
-    u32 i;
-
-    gma->numModels = *(u32 *)(fileData + 0);
-    gma->modelsBase = fileData + *(u32 *)(fileData + 4);
-    gma->modelEntries = fileData + 8;
-    gma->namesBase = (char *)(gma->modelEntries + gma->numModels * 8);
-    gma->flags = 0;
-    for (i = 0; i < gma->numModels; i++) {
-        struct PcGMAEntry *entry =
-            (struct PcGMAEntry *)(gma->modelEntries + i * 8);
-        if ((uptr)entry->model == 0xFFFFFFFFu) { /* null-model sentinel */
-            entry->model = 0;
-            entry->name = s_invalidModelName;
-        } else {
-            entry->model = gma->modelsBase + (uptr)entry->model;
-            entry->name = gma->namesBase + (uptr)entry->name;
-            g_init_gma_model_materials(entry->model, tpl, 0);
-        }
-    }
-}
-
-struct PcTPL;
-struct PcGMA *g_load_gma(char *file, void *tpl);
-struct PcTPL *g_load_tpl(char *file);
+struct GMA *g_load_gma(char *file, struct TPL *tpl);
+struct TPL *g_load_tpl(char *file);
 
 /* asm 0x80006DA8 (load_common_gma_tpl, DOL init): loads init/common.tpl +
  * init/common.gma into init_common_tpl/init_common_gma.  On PC the DOL
@@ -359,8 +372,8 @@ struct PcTPL *g_load_tpl(char *file);
  * #ifndef __MWERKS__ hook right before g_load_init_common(). */
 s32 DVDChangeDir(char *path);
 
-struct PcGMA *init_common_gma;
-struct PcTPL *init_common_tpl;
+struct GMA *init_common_gma;
+struct TPL *init_common_tpl;
 
 void load_common_gma_tpl(void)
 {

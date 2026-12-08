@@ -48,6 +48,15 @@ void adsp_stream_start(int s, const int16_t coefs[16], uint64_t step, float gain
 void adsp_stream_set(int s, uint64_t step, float gainL, float gainR);
 void adsp_stream_stop(int s);
 
+/* DVD audio stream (DTK, dtk_shim.c): 48 kHz stereo disc ADPCM (.adp), the
+ * whole file in memory (owned by the caller until adsp_free() of it), mixed
+ * as music.  Plays once from the start and then goes silent; gains are the
+ * AI stream volumes (0..1, ramped over a tick).  paused = hold position,
+ * output nothing.  Stop takes effect at once (the data may be freed next). */
+void adsp_dtk_start(const uint8_t *adp, uint32_t bytes, float gainL, float gainR);
+void adsp_dtk_set(float gainL, float gainR, int paused);
+void adsp_dtk_stop(void);
+
 /* Aux sends (MusyX aux A = reverb bus, aux B = chorus bus): target gains
  * g[0..2] = aux A L, R, S and g[3..5] = aux B L, R, S, ramped over a tick
  * (taken as-is if the voice was started in the same tick). */

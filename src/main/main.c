@@ -419,8 +419,15 @@ int main(int argc, char* argv[]) {
          * which run before the REL on GC */
         extern void gxutil_init(void);
         extern void fn_800694F4(void);
+        extern void g_set_gx_vtx_formats(void);
+        extern void (*pc_gx_frame_start_hook)(void);
+        extern int pc_dl_selftest(void);
+        g_set_gx_vtx_formats();       /* g_init_console_gx (0x80064950) */
+        pc_gx_frame_start_hook = g_set_gx_vtx_formats;  /* and every frame */
         gxutil_init();
         fn_800694F4();
+        if (getenv("SMB2_DL_SELFTEST") && atoi(getenv("SMB2_DL_SELFTEST")))
+            exit(pc_dl_selftest());   /* dl_selftest.c: GX decoder + every GMA */
     }
     printf("\nHanding off to SMB2 _prolog()...\n\n");
     fflush(stdout);

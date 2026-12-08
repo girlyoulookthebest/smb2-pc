@@ -1174,6 +1174,8 @@ void sndMasterVolume(u8 volume, u16 time, u8 music, u8 fx)
 /* ------------------------------------------------------------------ */
 /* per-frame service (video_finish_frame)                              */
 
+void dtk_tick(void);   /* dtk_shim.c: DVD audio stream */
+
 void musyx_frame(void)
 {
     static u32 frames, ticksDone;
@@ -1187,6 +1189,7 @@ void musyx_frame(void)
             streams_tick();
             voices_tick();
         }
+        dtk_tick();
         adsp_tick();
         while (s_npendingFree > 0)
             adsp_free(s_pendingFree[--s_npendingFree]);

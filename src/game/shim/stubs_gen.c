@@ -6,16 +6,12 @@ void shim_log_once(const char *sym);
 #define PC_STUB_SCALE (sizeof(void *) / 4)
 
 /* FONT_DEFINITIONS is defined in font_defs_gen.c (DOL table data). */
-int GXCallDisplayList() { shim_log_once("GXCallDisplayList"); return 0; }
-int GXClearVtxDesc() { shim_log_once("GXClearVtxDesc"); return 0; }
 int GXDrawSphere() { shim_log_once("GXDrawSphere"); return 0; }
 int GXInitTexObjWrapMode() { shim_log_once("GXInitTexObjWrapMode"); return 0; }
 int GXInvalidateTexAll() { shim_log_once("GXInvalidateTexAll"); return 0; }
 int GXPeekZ() { shim_log_once("GXPeekZ"); return 0; }
 int GXPixModeSync() { shim_log_once("GXPixModeSync"); return 0; }
 int GXSetDispCopyYScale() { shim_log_once("GXSetDispCopyYScale"); return 0; }
-int GXSetVtxAttrFmt() { shim_log_once("GXSetVtxAttrFmt"); return 0; }
-int GXSetVtxDesc() { shim_log_once("GXSetVtxDesc"); return 0; }
 int PADControlAllMotors() { shim_log_once("PADControlAllMotors"); return 0; }
 int PADControlMotor() { shim_log_once("PADControlMotor"); return 0; }
 int PERFDumpScreen() { shim_log_once("PERFDumpScreen"); return 0; }
@@ -53,7 +49,6 @@ int fn_8005AB6C() { shim_log_once("fn_8005AB6C"); return 0; }
 void *fn_8005AF8C() { shim_log_once("fn_8005AF8C"); return 0; }
 int fn_8005B334() { shim_log_once("fn_8005B334"); return 0; }
 int fn_8005B630() { shim_log_once("fn_8005B630"); return 0; }
-int fn_8006ABF0() { shim_log_once("fn_8006ABF0"); return 0; }
 int fn_8006AF40() { shim_log_once("fn_8006AF40"); return 0; }
 void *fn_8006F330() { shim_log_once("fn_8006F330"); return 0; }
 double fn_8007682C() { shim_log_once("fn_8007682C"); return 0.0; }

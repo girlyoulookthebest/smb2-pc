@@ -87,6 +87,34 @@ the same input. Function and table addresses are noted at each function.
 `tools/musyxfx/` checks the port bit for bit against the DOL code run in a
 Gekko interpreter (`build_fxtest.sh`, then `fxcheck.py`).
 
+## DVD audio streams (`src/game/shim/dtk_shim.c`)
+
+Monkey Baseball's music does not go through MusyX: `baseball_28.c` queues
+`/snd/adp/bbl_*.adp` with the SDK's DTK library, which on the GC streams
+them straight off the disc through the AI's streaming input (48 kHz stereo,
+the "ADP" 4-bit ADPCM of 32-byte blocks: two header bytes, two copies, 28
+sample pairs). Up to 1.1.17 the port stubbed DTK out, so Baseball had no
+music.
+
+* `dtk_shim.c` is DTK on the game thread: track queue, states (stop / run /
+  pause), repeat mode, volume, and the AI stream sample counter the game
+  reads (`AIGetStreamSampleCount`) to cut and loop each track at its own
+  length. Behaviour follows the DOL's DTK (0x80021958..0x8002236C) with the
+  DVD round trips made synchronous: the counter restarts on every start and
+  resume, and the end of a file is noticed at the AI stream interrupt (every
+  48000 samples) and acted on at the next one. It advances on the synth tick
+  (`dtk_tick` in `musyx_frame`), so the game sees the same counts each run.
+* A queued track is read whole into memory (the largest, bbl_main, is 4 MB);
+  the worker decodes it as it plays (`adsp_dtk_*`) into the music category,
+  scaled by the AI stream volume (linear, /255), as Dolphin does.
+* `hyosho.adp`, the 7th track in Baseball's table, is not on the disc; its
+  `DTKQueueTrack` fails as on the GC.
+
+The disc also holds `snd/adp/tns_*.adp` for Monkey Tennis, whose REL is not
+in the port yet; it will play through the same path. The 7 `adx/*.adx` files
+are only played by the debug test mode's ADX page (`adx_test.c`), so CRI
+ADX stays stubbed.
+
 ## Mixer (Options > Sound)
 
 The game's Sound page (sel_ngc `fn_3_1119C`, one row: Sound Setting = mono /
@@ -105,8 +133,9 @@ the voice's aux sends) and then the mix by Master. Nothing in the game data
 or the synth changes, so the game sees the same voices and timings.
 
 * **Music**: `snd/stream/` streams (smgr.c `fn_1_393B0` passes the file to
-  `pc_snd_stream_file` before `sndStreamActivate`). `snd/stream_se/`
-  streams (ambiences, story cutscene sound tracks) count as sound effects.
+  `pc_snd_stream_file` before `sndStreamActivate`), and Baseball's DVD audio
+  stream (DTK). `snd/stream_se/` streams (ambiences, story cutscene sound
+  tracks) count as sound effects.
 * **Cues**: sound.c `g_smth_calls_sndFXStartParaInfo` passes the cue's index
   in the sound table (`lbl_1_rodata_148C`, 0x5B8 entries) to `pc_snd_fx_cue`
   right before its `sndFXStartParaInfo`; voices a SoundMacro starts inherit

@@ -13,6 +13,7 @@
 #include <math.h>
 #include "perf.h"
 #include "pc_settings.h"
+#include "pc_gx_cp.h"
 
 /* GX core state */
 typedef struct {
@@ -82,7 +83,6 @@ static unsigned s_tc_serial = 1;
 static void gxfx_init_state(void);
 static void gxfx_build(GxCore* gl);
 static void gxfx_trace(void);
-static void gxfx_leave(void);
 static int gx_ui_tev_eff(const GxCore* gl);
 /* gx_ui_tev_eff() of the batch being flushed (see there) */
 static int s_ui_eff;
@@ -111,6 +111,7 @@ static void gxind_reset(void);
 static int n_tev_clamped(void);
 
 static void gx_flush_batch(GxCore* gl);
+static void (*s_capture)(const PcGxCapDraw* d);   /* self-tests (pc_gx_capture) */
 
 /* when >0, binds and flushes of 24x24 fmt-2 textures (ARAM font glyph pages)
  * print and decrement this - separate budget from g_mtx_trace because the 3D
@@ -700,6 +701,18 @@ static void gx_flush_batch(GxCore* gl) {
 static void gx_flush_batch_impl(GxCore* gl) {
     int traced = 0;
     if (gl->vertex_count == 0) return;
+    if (s_capture) {   /* self-test recording sink: nothing reaches the GPU */
+        PcGxCapDraw d;
+        d.prim = gl->current_prim_type;
+        d.nverts = gl->vertex_count;
+        d.mtx_idx = gl->current_mtx_idx;
+        d.has_tc = gl->batch_has_texcoord;
+        d.v = gl->vertex_buffer;
+        s_capture(&d);
+        gl->vertex_count = 0;
+        gl->batch_has_texcoord = 0;
+        return;
+    }
     g_gl_draw_calls++;
     g_gl_draw_verts += gl->vertex_count;
     if (g_glyph_trace > 0 && s_bound_obj[0] && s_bound_obj[0]->width == 24 &&
@@ -1205,6 +1218,7 @@ void gx_start_new_frame(void) {
         extern void gx_ui_tev_disable(void);
         gx_ui_tev_disable();
     }
+    if (pc_gx_frame_start_hook) pc_gx_frame_start_hook();   /* g_set_gx_vtx_formats */
 }
 
 /* Last viewport in GC EFB coordinates, for GXGetViewportv (sel_ngc's menu
@@ -1278,8 +1292,6 @@ void GXSetZMode(uint8_t compareEnable, int func, uint8_t updateEnable) {
 
 /* Display list recording: not on PC (only perf.c's debug meter records
  * one, through gxutil.c's wrappers) */
-void GXBeginDisplayList(void* list, uint32_t size) { (void)list; (void)size; }
-uint32_t GXEndDisplayList(void) { return 0; }
 
 void GXSetColorUpdate(uint8_t updateEnable) {
     /* only reached through GXSetColorUpdate_cached, which nothing calls */
@@ -1361,7 +1373,6 @@ void GXSetTevColor(int id, GXColor color) {
  * plain vertexcolor*texture pipeline.  avdisp material setup and the frame
  * boundary call this to leave UI TEV mode. */
 void gx_ui_tev_disable(void) {
-    gxfx_leave();
     if (g_core && g_core->ui_tev) {
         gx_flush_pending(g_core);
         g_core->ui_tev = 0;
@@ -1918,7 +1929,10 @@ void GXSetProjectionv(const float* p) {
 
 
 
+void gx_set_multi_texcoord(int on);
 void GXBegin(int type, int vtxFmt, uint16_t nverts) {
+    /* immediate mode streams TEX0 only (texgens naming TEX1/TEX2 read TEX0) */
+    gx_set_multi_texcoord(0);
     if (g_core) core_begin(g_core, type, vtxFmt, nverts);
 }
 
@@ -1952,7 +1966,6 @@ void pc_gx_color4u8(uint8_t r, uint8_t g, uint8_t b, uint8_t a) { GXColor4u8(r, 
 void pc_gx_tex2f(float s, float t) { GXTexCoord2f32(s, t); }
 void pc_gx_pos3s16(int16_t x, int16_t y, int16_t z) { GXPosition3f32(x, y, z); }
 void pc_gx_tex2s16(int16_t s, int16_t t) { GXTexCoord2f32(s, t); }
-void pc_gx_fifo_s8(int8_t v) { (void)v; }
 
 /* Matrix math helpers */
 void C_MTXPerspective(Mtx44 m, float fovY, float aspect, float n, float f) {
@@ -2100,9 +2113,10 @@ void MTXMultVecSR(const Mtx m, const Vec* src, Vec* dst) {
  * 7,6,... and relies on lighting with register colors.
  *
  * Mode selection (shader):  ui_tev (sprite/text path, GXSetTevColor) wins,
- * then "gx mode" (set by any channel/TEV setter below), else the legacy
- * vertexcolor*tex0 path that avdisp_shim relies on (avdisp material setup
- * and the frame boundary call gx_ui_tev_disable(), which leaves gx mode).
+ * then "gx mode" (set by any channel/TEV setter below; it stays on once set,
+ * the GX state persists across frames as on GC), else the plain
+ * vertexcolor*tex0 path (only before the first TEV setter at boot).  The
+ * frame boundary calls gx_ui_tev_disable(), which leaves the UI shortcut.
  * ====================================================================== */
 
 
@@ -2355,35 +2369,6 @@ static void gxfx_trace(void) {
             s_gx.chan_diff[0], s_gx.chan_attn[0],
             s_gx.mat[0], s_gx.mat[1], s_gx.mat[2], s_gx.mat[3],
             s_gx.amb[0], s_gx.amb[1], s_gx.amb[2]);
-}
-
-/* avdisp material setup / frame start: leave gx mode.  Also put the TEV
- * back roughly where the (unemulated) avdisp/GMA path would leave it on GC
- * (1 stage, texture * rasterized color, unlit vertex color), so the next
- * partially-configured GX draw doesn't inherit some earlier draw's setup. */
-static void gxfx_leave(void) {
-    int i;
-    extern void pc_gxcache_forget_tev(void);
-    /* this resets TEV state behind the game's GX cache (gxcache.c) */
-    pc_gxcache_forget_tev();
-    gxind_reset();
-    /* every avdisp TEV stage sets its swap mode (0/0 except the alpha
-     * layers, which the avdisp shim sets itself) */
-    for (i = 0; i < 16; i++)
-        gxfx_swap_mode(i, 0, 0);
-    if (!s_gx.mode) return;
-    if (g_core) gx_flush_pending(g_core);
-    s_gx.mode = 0;
-    s_gx.n_stages = 1;
-    gxfx_set_tev_op_inputs(0, 0);
-    s_gx.ord[0][0] = 0; s_gx.ord[0][1] = 0; s_gx.ord[0][2] = 1;
-    s_gx.cop[0][0] = s_gx.cop[0][1] = s_gx.cop[0][2] = 0; s_gx.cop[0][3] = 1;
-    s_gx.aop[0][0] = s_gx.aop[0][1] = s_gx.aop[0][2] = 0; s_gx.aop[0][3] = 1;
-    for (i = 0; i < 2; i++) {
-        s_gx.chan_enable[i] = 0;
-        s_gx.chan_matsrc[i] = 1;
-    }
-    s_gx.dirty = 1;
 }
 
 /* ---- channels ---- */
@@ -2758,9 +2743,10 @@ static void tex_flush(void) { if (g_core) gx_flush_pending(g_core); }
 static int s_tg_src[8] = {4, 4, 4, 4, 4, 4, 4, 4};
 
 /* Per-vertex TEX1/TEX2 coordinates (vertex floats 12-13 / 14-15).  Only
- * the avdisp shim's multi-layer GMA materials emit them; while
- * s_multi_tc is off every texgen reads TEX0 as before, so callers that
- * name GX_TG_TEX1+ without streaming those coordinates are unaffected. */
+ * command-processor draws (display lists, FIFO vertex writes) whose vertex
+ * descriptor has TEX1/TEX2 stream them and switch s_multi_tc on
+ * (cp_draw_begin); immediate-mode draws switch it off, so callers that name
+ * GX_TG_TEX1+ without streaming those coordinates read TEX0 as before. */
 static int s_multi_tc;
 
 void gx_set_multi_texcoord(int on) {
@@ -2819,11 +2805,6 @@ static int tex_load_post_mtx(const Mtx mtx, int id) {
     return 1;
 }
 
-/* avdisp_shim.c: honour the custom material callback only while the GX TEV
- * emulation is drawing (the caller's TEV setup is then what gets drawn) */
-int gx_tex_gxfx_active(void) {
-    return s_gx.mode != 0 && g_core && !g_core->ui_tev;
-}
 
 /* ---- fog ----
  * The game's fog state lives in the decomp's gxutil.c: it calls GXSetFog when
@@ -2856,48 +2837,1034 @@ void GXSetFog(int type, float startz, float endz, float nearz, float farz, GXCol
     fog_set_color_rgb(color.r, color.g, color.b);
 }
 
-/* BP register writes */
+/* ======================================================================
+ * GX command processor: vertex descriptor (VCD), vertex attribute formats
+ * (VAT), arrays, GXCallDisplayList, display list recording and the
+ * write-gather FIFO sinks (include/pc_gx_cp.h has the contract).
+ *
+ * One decoder serves display lists (big-endian bytes in memory) and the
+ * direct FIFO writes (the typed sinks turn each store into the big-endian
+ * bytes the GC FIFO would carry).  The state is kept as the hardware CP
+ * registers; the GX API setters encode into them, so CP loads from a
+ * display list and API calls see one state.  Draw vertices are decoded per
+ * the CURRENT VCD/VAT/arrays and emitted through the same path as the
+ * immediate-mode API (core_position3f32 ...).  Immediate-mode calls never
+ * look at the VCD.
+ * ====================================================================== */
+
+/* GXAttr numbers */
+#define CP_VA_PNMTXIDX 0
+#define CP_VA_TEX0MTXIDX 1
+#define CP_VA_POS 9
+#define CP_VA_NRM 10
+#define CP_VA_CLR0 11
+#define CP_VA_CLR1 12
+#define CP_VA_TEX0 13
+#define CP_VA_NBT 25
+#define CP_NATTR 21              /* PNMTXIDX .. TEX7 */
+
+static struct {
+    uint32_t vcd_lo, vcd_hi;     /* CP 0x50 / 0x60 */
+    uint32_t vat_a[8], vat_b[8], vat_c[8];   /* CP 0x70 / 0x80 / 0x90 + fmt */
+    uint32_t base[16];           /* CP 0xA0 + n: array base (host address) */
+    uint32_t stride[16];         /* CP 0xB0 + n */
+    int inited;
+} s_cp;
+
+static uint32_t s_xf_mem[0x800]; /* XF matrix / normal / post / light memory */
+static uint32_t s_bp_reg[256], s_bp_mask = 0xFFFFFF;
+static const PcGxVtxHook* s_vtx_hook;
+void (*pc_gx_frame_start_hook)(void);
+
+static void cp_log_once(int id, const char* fmt, uint32_t a, uint32_t b) {
+    static uint32_t s_logged[4];
+    if (id < 0 || id >= 128 || (s_logged[id >> 5] & (1u << (id & 31)))) return;
+    s_logged[id >> 5] |= 1u << (id & 31);
+    fprintf(stderr, "[gx] ");
+    fprintf(stderr, fmt, (unsigned)a, (unsigned)b);
+    fprintf(stderr, "\n");
+}
+
+static void cp_init(void) {
+    int i;
+    if (s_cp.inited) return;
+    /* GXInit: ByteDequant (VAT A bit 30) and VCacheEnhance (VAT B bit 31) */
+    for (i = 0; i < 8; i++) {
+        s_cp.vat_a[i] = 1u << 30;
+        s_cp.vat_b[i] = 1u << 31;
+    }
+    s_cp.inited = 1;
+}
+
+static uint32_t cp_be32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint16_t cp_be16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static float cp_bef(const uint8_t* p) {
+    union { uint32_t u; float f; } v;
+    v.u = cp_be32(p);
+    return v.f;
+}
+
+static uint32_t cp_addr32(const void* p, const char* what) {
+    uintptr_t a = (uintptr_t)p;
+    (void)what;
+#if __SIZEOF_POINTER__ > 4
+    if ((uint64_t)a > 0xFFFFFFFFull) {
+        cp_log_once(0, "address above 4 GiB passed as a GX address (%x%08x)", (uint32_t)(a >> 32), (uint32_t)a);
+        return 0;
+    }
+#endif
+    return (uint32_t)a;
+}
+
+/* ---- VCD / VAT field access ---- */
+
+/* VCD type of attribute a: 0 none, 1 direct, 2 index8, 3 index16 */
+static int cp_vcd(int a) {
+    if (a == CP_VA_PNMTXIDX) return s_cp.vcd_lo & 1;
+    if (a < CP_VA_POS) return (s_cp.vcd_lo >> a) & 1;
+    if (a <= CP_VA_CLR1) return (s_cp.vcd_lo >> (9 + 2 * (a - CP_VA_POS))) & 3;
+    return (s_cp.vcd_hi >> (2 * (a - CP_VA_TEX0))) & 3;
+}
+
+static void cp_set_vcd(int a, int type) {
+    uint32_t t = (uint32_t)type & 3;
+    if (a == CP_VA_NBT) a = CP_VA_NRM;
+    if (a < 0 || a >= CP_NATTR) return;
+    if (a < CP_VA_POS) {
+        s_cp.vcd_lo = (s_cp.vcd_lo & ~(1u << a)) | ((t != 0) << a);
+    } else if (a <= CP_VA_CLR1) {
+        int sh = 9 + 2 * (a - CP_VA_POS);
+        s_cp.vcd_lo = (s_cp.vcd_lo & ~(3u << sh)) | (t << sh);
+    } else {
+        int sh = 2 * (a - CP_VA_TEX0);
+        s_cp.vcd_hi = (s_cp.vcd_hi & ~(3u << sh)) | (t << sh);
+    }
+}
+
+/* VAT bit positions per attribute POS..TEX7: register (0 A, 1 B, 2 C), count
+ * bit, type bit (3 bits), frac bit (5 bits, -1 none); TEX4's frac is VAT C
+ * bits 0-4 */
+static const int8_t s_vat_pos[12][4] = {
+    {0, 0, 1, 4}, {0, 9, 10, -1}, {0, 13, 14, -1}, {0, 17, 18, -1},
+    {0, 21, 22, 25}, {1, 0, 1, 4}, {1, 9, 10, 13}, {1, 18, 19, 22},
+    {1, 27, 28, -2}, {2, 5, 6, 9}, {2, 14, 15, 18}, {2, 23, 24, 27},
+};
+
+static uint32_t* cp_vat_reg(int fmt, int r) {
+    return r == 0 ? &s_cp.vat_a[fmt] : r == 1 ? &s_cp.vat_b[fmt] : &s_cp.vat_c[fmt];
+}
+
+static void cp_vat_get(int fmt, int a, int* cnt, int* type, int* frac) {
+    const int8_t* d = s_vat_pos[a - CP_VA_POS];
+    uint32_t v = *cp_vat_reg(fmt, d[0]);
+    *cnt = (v >> d[1]) & 1;
+    *type = (v >> d[2]) & 7;
+    if (d[3] == -2) *frac = s_cp.vat_c[fmt] & 31;
+    else if (d[3] >= 0) *frac = (v >> d[3]) & 31;
+    else *frac = 0;
+}
+
+static void cp_vat_set(int fmt, int a, int cnt, int type, int frac) {
+    const int8_t* d;
+    uint32_t* r;
+    if (fmt < 0 || fmt >= 8) return;
+    if (a == CP_VA_NBT) a = CP_VA_NRM;
+    if (a < CP_VA_POS || a >= CP_NATTR) return;
+    d = s_vat_pos[a - CP_VA_POS];
+    r = cp_vat_reg(fmt, d[0]);
+    if (a == CP_VA_NRM) {
+        /* GX_NRM_XYZ 0, GX_NRM_NBT 1, GX_NRM_NBT3 2 (NormalIndex3, A bit 31) */
+        s_cp.vat_a[fmt] = (s_cp.vat_a[fmt] & ~(1u << 31)) | ((uint32_t)(cnt == 2) << 31);
+        cnt = cnt != 0;
+    }
+    *r = (*r & ~(1u << d[1])) | ((uint32_t)(cnt & 1) << d[1]);
+    *r = (*r & ~(7u << d[2])) | ((uint32_t)(type & 7) << d[2]);
+    if (d[3] == -2)
+        s_cp.vat_c[fmt] = (s_cp.vat_c[fmt] & ~31u) | ((uint32_t)frac & 31);
+    else if (d[3] >= 0)
+        *r = (*r & ~(31u << d[3])) | (((uint32_t)frac & 31) << d[3]);
+}
+
+/* ---- vertex layout ---- */
+
+typedef struct {
+    uint8_t vcd[CP_NATTR];       /* 0 none, 1 direct, 2 index8, 3 index16 */
+    uint8_t cnt[CP_NATTR], type[CP_NATTR], frac[CP_NATTR];
+    uint8_t esize[CP_NATTR];     /* bytes of the direct data (one element) */
+    int nbt3;                    /* NBT with three indices */
+    int size;                    /* bytes per vertex */
+} CpLayout;
+
+static int cp_comp_bytes(int type) { return type <= 1 ? 1 : type <= 3 ? 2 : 4; }
+static int cp_color_bytes(int type) {
+    static const uint8_t s_b[8] = {2, 3, 4, 2, 3, 4, 4, 4};
+    return s_b[type & 7];
+}
+
+static void cp_layout(int fmt, CpLayout* L) {
+    int a;
+    memset(L, 0, sizeof(*L));
+    L->nbt3 = (s_cp.vat_a[fmt] >> 31) & 1;
+    for (a = 0; a < CP_NATTR; a++) {
+        int t = cp_vcd(a), cnt = 0, type = 0, frac = 0, es = 0;
+        L->vcd[a] = (uint8_t)t;
+        if (!t) continue;
+        if (a < CP_VA_POS) {
+            es = 1;
+        } else {
+            cp_vat_get(fmt, a, &cnt, &type, &frac);
+            if (a == CP_VA_POS) es = (cnt ? 3 : 2) * cp_comp_bytes(type);
+            else if (a == CP_VA_NRM) es = (cnt ? 9 : 3) * cp_comp_bytes(type);
+            else if (a <= CP_VA_CLR1) es = cp_color_bytes(type);
+            else es = (cnt ? 2 : 1) * cp_comp_bytes(type);
+            /* u8/s8 position/texcoord shifts apply only with ByteDequant */
+            if (type <= 1 && !((s_cp.vat_a[fmt] >> 30) & 1)) frac = 0;
+        }
+        L->cnt[a] = (uint8_t)cnt;
+        L->type[a] = (uint8_t)type;
+        L->frac[a] = (uint8_t)frac;
+        L->esize[a] = (uint8_t)es;
+        if (t == 1) L->size += es;
+        else if (a == CP_VA_NRM && L->nbt3 && cnt) L->size += 3 * (t == 2 ? 1 : 2);
+        else L->size += t == 2 ? 1 : 2;
+    }
+}
+
+/* one component, dequantised (f32 ignores the shift) */
+static float cp_comp(const uint8_t* p, int type, float scale) {
+    switch (type) {
+    case 0: return (float)p[0] * scale;
+    case 1: return (float)(int8_t)p[0] * scale;
+    case 2: return (float)cp_be16(p) * scale;
+    case 3: return (float)(int16_t)cp_be16(p) * scale;
+    default: return cp_bef(p);
+    }
+}
+
+static void cp_color(const uint8_t* p, int type, int cnt, uint8_t c[4]) {
+    uint32_t v, r, g, b;
+    c[3] = 0xFF;
+    switch (type) {
+    case 0:  /* RGB565 */
+        v = cp_be16(p);
+        r = (v >> 11) & 31; g = (v >> 5) & 63; b = v & 31;
+        c[0] = (uint8_t)((r << 3) | (r >> 2));
+        c[1] = (uint8_t)((g << 2) | (g >> 4));
+        c[2] = (uint8_t)((b << 3) | (b >> 2));
+        break;
+    case 1: case 2:  /* RGB8, RGBX8 */
+        c[0] = p[0]; c[1] = p[1]; c[2] = p[2];
+        break;
+    case 3:  /* RGBA4 */
+        v = cp_be16(p);
+        c[0] = (uint8_t)(((v >> 12) & 15) * 17);
+        c[1] = (uint8_t)(((v >> 8) & 15) * 17);
+        c[2] = (uint8_t)(((v >> 4) & 15) * 17);
+        c[3] = (uint8_t)((v & 15) * 17);
+        break;
+    case 4:  /* RGBA6 */
+        v = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+        r = (v >> 18) & 63; g = (v >> 12) & 63; b = (v >> 6) & 63;
+        c[0] = (uint8_t)((r << 2) | (r >> 4));
+        c[1] = (uint8_t)((g << 2) | (g >> 4));
+        c[2] = (uint8_t)((b << 2) | (b >> 4));
+        r = v & 63;
+        c[3] = (uint8_t)((r << 2) | (r >> 4));
+        break;
+    default: /* RGBA8 */
+        c[0] = p[0]; c[1] = p[1]; c[2] = p[2]; c[3] = p[3];
+        break;
+    }
+    if (!cnt) c[3] = 0xFF;    /* GX_CLR_RGB */
+}
+
+/* data of attribute a: the stream itself (direct) or the array element */
+static const uint8_t* cp_attr_data(const CpLayout* L, int a, const uint8_t** pp, int sub) {
+    const uint8_t* p = *pp;
+    int t = L->vcd[a];
+    uint32_t idx, base;
+    if (t == 1) {
+        *pp = p + L->esize[a];
+        return p;
+    }
+    idx = t == 2 ? p[0] : cp_be16(p);
+    *pp = p + (t == 2 ? 1 : 2);
+    base = s_cp.base[a - CP_VA_POS];
+    if (!base) {
+        static const uint8_t s_zero[64];
+        cp_log_once(1, "indexed attribute %u without an array (fmt %u)", (uint32_t)a, 0);
+        return s_zero;
+    }
+    (void)sub;
+    return (const uint8_t*)(uintptr_t)(base + idx * s_cp.stride[a - CP_VA_POS]);
+}
+
+static void cp_vertex(GxCore* gl, const CpLayout* L, const uint8_t* p) {
+    float pos[3] = {0, 0, 0}, nrm[3] = {0, 0, 0}, tex[3][2];
+    uint8_t clr[4];
+    int a, has_pos = 0, has_nrm = 0, has_clr = 0, texmask = 0, mtx = -1;
+    const PcGxVtxHook* h = s_vtx_hook;
+
+    for (a = 0; a < CP_NATTR; a++) {
+        const uint8_t* d;
+        int k, type, n;
+        float sc;
+        if (!L->vcd[a]) continue;
+        if (a < CP_VA_POS) {                 /* matrix indices: u8, direct */
+            if (a == CP_VA_PNMTXIDX) mtx = p[0];
+            else cp_log_once(2, "TEX%uMTXIDX in a vertex (ignored)", (uint32_t)(a - 1), 0);
+            p++;
+            continue;
+        }
+        if (a == CP_VA_NRM && L->nbt3 && L->cnt[a] && L->vcd[a] >= 2) {
+            /* NBT3: three indices (normal, binormal, tangent); only N is used */
+            const uint8_t* q = p;
+            d = cp_attr_data(L, a, &q, 0);
+            p += 3 * (L->vcd[a] == 2 ? 1 : 2);
+        } else {
+            d = cp_attr_data(L, a, &p, 0);
+        }
+        type = L->type[a];
+        if (a == CP_VA_POS) {
+            n = L->cnt[a] ? 3 : 2;
+            sc = 1.0f / (float)(1u << L->frac[a]);
+            for (k = 0; k < n; k++) pos[k] = cp_comp(d + k * cp_comp_bytes(type), type, sc);
+            has_pos = 1;
+        } else if (a == CP_VA_NRM) {
+            /* the hardware fixes the normal shift: 6 for 8-bit, 14 for 16-bit */
+            sc = type <= 1 ? 1.0f / 64.0f : 1.0f / 16384.0f;
+            for (k = 0; k < 3; k++) nrm[k] = cp_comp(d + k * cp_comp_bytes(type), type, sc);
+            has_nrm = 1;
+        } else if (a == CP_VA_CLR0) {
+            cp_color(d, type, L->cnt[a], clr);
+            has_clr = 1;
+        } else if (a == CP_VA_CLR1) {
+            /* no second colour in the core's vertex */
+        } else {
+            int t = a - CP_VA_TEX0;
+            if (t < 3) {
+                sc = 1.0f / (float)(1u << L->frac[a]);
+                tex[t][0] = cp_comp(d, type, sc);
+                tex[t][1] = L->cnt[a] ? cp_comp(d + cp_comp_bytes(type), type, sc) : 0.0f;
+                texmask |= 1 << t;
+            }
+        }
+    }
+    if (!has_pos) {
+        cp_log_once(3, "draw without GX_VA_POS (vcd %x %x)", s_cp.vcd_lo, s_cp.vcd_hi);
+        return;
+    }
+    if (mtx >= 0) {
+        /* per-vertex matrix (stitched models): transform into view space by
+         * the loaded position / normal matrix, as the XF unit does; the
+         * batch is drawn with an identity modelview (cp_draw_begin) */
+        int id = mtx;
+        const float (*vm)[4];
+        const float (*nm)[4];
+        if (id % 3 != 0 || id >= 30) {
+            cp_log_once(4, "PNMTXIDX %u not a GX_PNMTX id", (uint32_t)id, 0);
+            id = id >= 30 ? 0 : id / 3 * 3;
+        }
+        vm = gl->modelview_matrices[id];
+        nm = s_gx.nrm[id];
+        {
+            float tx = vm[0][0] * pos[0] + vm[0][1] * pos[1] + vm[0][2] * pos[2] + vm[0][3];
+            float ty = vm[1][0] * pos[0] + vm[1][1] * pos[1] + vm[1][2] * pos[2] + vm[1][3];
+            float tz = vm[2][0] * pos[0] + vm[2][1] * pos[1] + vm[2][2] * pos[2] + vm[2][3];
+            pos[0] = tx; pos[1] = ty; pos[2] = tz;
+        }
+        if (has_nrm) {
+            float tx = nm[0][0] * nrm[0] + nm[0][1] * nrm[1] + nm[0][2] * nrm[2];
+            float ty = nm[1][0] * nrm[0] + nm[1][1] * nrm[1] + nm[1][2] * nrm[2];
+            float tz = nm[2][0] * nrm[0] + nm[2][1] * nrm[1] + nm[2][2] * nrm[2];
+            nrm[0] = tx; nrm[1] = ty; nrm[2] = tz;
+        }
+    }
+    core_position3f32(gl, pos[0], pos[1], pos[2]);
+    if (has_nrm) core_normal3f32(gl, nrm[0], nrm[1], nrm[2]);
+    if (!has_clr && h && h->use_mat) {
+        memcpy(clr, h->mat_rgba, 4);
+        has_clr = 1;
+    }
+    if (has_clr) {
+        if (h && h->color) h->color(clr);
+        core_color4u8(gl, clr[0], clr[1], clr[2], clr[3]);
+    }
+    if (!(h && h->drop_tex) && texmask && gl->vertex_count > 0) {
+        float* v = &gl->vertex_buffer[(gl->vertex_count - 1) * 16];
+        int t;
+        if (texmask & 1) core_texcoord2f32(gl, tex[0][0], tex[0][1]);
+        for (t = 1; t < 3; t++)
+            if (texmask & (1 << t)) {
+                v[10 + 2 * t] = tex[t][0];
+                v[11 + 2 * t] = tex[t][1];
+            }
+    }
+}
+
+/* ---- draws ---- */
+
+typedef struct {
+    int left;                    /* vertices still to come */
+    int pn_prev;                 /* matrix id to restore, -1 = none */
+    CpLayout L;
+} CpDraw;
+
+static const Mtx s_cp_identity = {
+    {1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f},
+};
+#define CP_SCRATCH_MTX 30        /* PC-only modelview slot (not a GX id) */
+
+static void cp_draw_end(CpDraw* d) {
+    d->left = 0;
+    if (!g_core) return;
+    core_end(g_core);
+    if (d->pn_prev >= 0) GXSetCurrentMtx(d->pn_prev);
+    d->pn_prev = -1;
+}
+
+static void cp_draw_begin(CpDraw* d, int op, unsigned count) {
+    GxCore* gl = g_core;
+    d->left = 0;
+    d->pn_prev = -1;
+    if (!gl) return;
+    cp_init();
+    cp_layout(op & 7, &d->L);
+    if (d->L.vcd[CP_VA_PNMTXIDX]) {
+        /* vertices arrive in view space: draw with an identity modelview */
+        if (memcmp(gl->modelview_matrices[CP_SCRATCH_MTX], s_cp_identity, sizeof(Mtx)) != 0)
+            core_load_modelview_matrix(gl, s_cp_identity, CP_SCRATCH_MTX);
+        if (memcmp(s_gx.nrm[CP_SCRATCH_MTX], s_cp_identity, sizeof(Mtx)) != 0)
+            gxfx_load_nrm(s_cp_identity, CP_SCRATCH_MTX);
+        d->pn_prev = gl->current_mtx_idx;
+        GXSetCurrentMtx(CP_SCRATCH_MTX);
+    }
+    /* texgens read TEX1/TEX2 when this draw's vertex descriptor has them */
+    gx_set_multi_texcoord(d->L.vcd[CP_VA_TEX0 + 1] || d->L.vcd[CP_VA_TEX0 + 2]);
+    /* the core takes the raw GC primitive opcode */
+    core_begin(gl, op & 0xF8, op & 7, (uint16_t)count);
+    d->left = (int)count;
+    if (!count) cp_draw_end(d);
+}
+
+/* ---- XF ---- */
+
+static void cp_xf_mtx(uint32_t lo, uint32_t hi) {
+    /* rebuild every matrix that overlaps the written words [lo, hi) */
+    Mtx m;
+    uint32_t a;
+    int r, c;
+    if (lo < 0x100) {            /* position / texture matrices, 4 words per row */
+        for (a = lo / 12 * 12; a < hi && a < 0x100; a += 12) {
+            int id = (int)(a / 4);
+            if (a + 12 > 0x100) break;
+            for (r = 0; r < 3; r++)
+                for (c = 0; c < 4; c++)
+                    memcpy(&m[r][c], &s_xf_mem[a + r * 4 + c], 4);
+            if (id < 30) GXLoadPosMtxImm(m, id);
+            else GXLoadTexMtxImm(m, id, 0 /* GX_MTX3x4 */);
+        }
+    }
+    if (hi > 0x400 && lo < 0x460) {   /* normal matrices, 3 words per row */
+        uint32_t s = lo < 0x400 ? 0 : (lo - 0x400) / 9 * 9;
+        for (a = 0x400 + s; a < hi && a + 9 <= 0x460; a += 9) {
+            for (r = 0; r < 3; r++) {
+                for (c = 0; c < 3; c++)
+                    memcpy(&m[r][c], &s_xf_mem[a + r * 3 + c], 4);
+                m[r][3] = 0.0f;
+            }
+            GXLoadNrmMtxImm(m, (int)(a - 0x400) / 3);
+        }
+    }
+    if (hi > 0x500 && lo < 0x600) {   /* dual-texture (post) matrices */
+        uint32_t s = lo < 0x500 ? 0 : (lo - 0x500) / 12 * 12;
+        for (a = 0x500 + s; a < hi && a + 12 <= 0x600; a += 12) {
+            for (r = 0; r < 3; r++)
+                for (c = 0; c < 4; c++)
+                    memcpy(&m[r][c], &s_xf_mem[a + r * 4 + c], 4);
+            GXLoadTexMtxImm(m, 64 + (int)(a - 0x500) / 4, 0);
+        }
+    }
+    if (hi > 0x600 && lo < 0x680)
+        cp_log_once(5, "XF light memory load %x (ignored)", lo, 0);
+}
+
+static void cp_xf_reg(uint32_t a, uint32_t v) {
+    GXColor col;
+    col.r = (uint8_t)(v >> 24); col.g = (uint8_t)(v >> 16);
+    col.b = (uint8_t)(v >> 8); col.a = (uint8_t)v;
+    switch (a) {
+    case 0x100A: GXSetChanAmbColor(4 /* GX_COLOR0A0 */, col); break;
+    case 0x100B: GXSetChanAmbColor(5 /* GX_COLOR1A1 */, col); break;
+    case 0x100C: GXSetChanMatColor(4, col); break;
+    case 0x100D: GXSetChanMatColor(5, col); break;
+    case 0x1018: GXSetCurrentMtx((int)(v & 0x3F)); break;  /* MatrixIndexA */
+    default: cp_log_once(6, "XF register %x = %x (ignored)", a, v); break;
+    }
+}
+
+static void cp_xf_write(uint32_t addr, const uint8_t* words, uint32_t n) {
+    uint32_t i, lo = addr, hi = addr + n;
+    for (i = 0; i < n; i++) {
+        uint32_t a = addr + i, v = cp_be32(words + 4 * i);
+        if (a < 0x800) s_xf_mem[a] = v;
+        else if (a >= 0x1000 && a < 0x1100) cp_xf_reg(a, v);
+        else cp_log_once(7, "XF write to %x (ignored)", a, 0);
+    }
+    if (lo < 0x800) cp_xf_mtx(lo, hi < 0x800 ? hi : 0x800);
+}
+
+/* ---- BP ---- */
+
 static void gx_bp_write(uint32_t v) {
-    static int s_logged;
-    switch (v >> 24) {
+    uint32_t reg = v >> 24, val;
+    if (reg == 0xFE) {           /* BP mask for the next write */
+        s_bp_mask = v & 0xFFFFFF;
+        return;
+    }
+    val = (s_bp_reg[reg] & ~s_bp_mask) | (v & s_bp_mask & 0xFFFFFF);
+    s_bp_mask = 0xFFFFFF;
+    s_bp_reg[reg] = val;
+    switch (reg) {
+    case 0x00: {  /* genMode: only the cull field (bits 14-15) is emulated */
+        /* hardware encoding: 1 = GX_CULL_BACK, 2 = GX_CULL_FRONT */
+        static const int s_hw_to_api[4] = {0, 2, 1, 3};
+        int mode = s_hw_to_api[(val >> 14) & 3];
+        if (g_core && g_core->current_cull_mode != mode) core_set_cull_mode(g_core, mode);
+        break;
+    }
     case 0xF1:  /* fog param 3: fog select (bits 21-23), projection (bit 20) */
-        if ((int)((v >> 21) & 7) != s_fog_fsel || (int)((v >> 20) & 1) != s_fog_ortho) {
+        if ((int)((val >> 21) & 7) != s_fog_fsel || (int)((val >> 20) & 1) != s_fog_ortho) {
             tex_flush();
-            s_fog_fsel = (v >> 21) & 7;
-            s_fog_ortho = (v >> 20) & 1;
+            s_fog_fsel = (val >> 21) & 7;
+            s_fog_ortho = (val >> 20) & 1;
         }
         break;
     case 0xF2:  /* fog colour */
         tex_flush();
-        fog_set_color_rgb((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+        fog_set_color_rgb((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF);
         break;
     default:
-        if (!s_logged) {
-            s_logged = 1;
-            fprintf(stderr, "[gx] unhandled BP write %08x\n", (unsigned)v);
-        }
+        cp_log_once(8, "unhandled BP write %x (first one only)", v, 0);
         break;
     }
 }
 
-/* Direct GX FIFO writes (gxutil.c): only BP register loads (0x61 + u32) */
-static int s_fifo_cmd;
-void pc_gx_fifo_u8(uint8_t v) {
-    if (v == 0x61) {
-        s_fifo_cmd = 0x61;
-    } else {
-        static int s_logged;
-        if (!s_logged) {
-            s_logged = 1;
-            fprintf(stderr, "[gx] unhandled FIFO command %02x\n", v);
+/* ---- CP register loads ---- */
+
+static void cp_reg_write(uint32_t reg, uint32_t v) {
+    cp_init();
+    if (reg == 0x50) s_cp.vcd_lo = v;
+    else if (reg == 0x60) s_cp.vcd_hi = v;
+    else if (reg >= 0x70 && reg < 0x78) s_cp.vat_a[reg & 7] = v;
+    else if (reg >= 0x80 && reg < 0x88) s_cp.vat_b[reg & 7] = v;
+    else if (reg >= 0x90 && reg < 0x98) s_cp.vat_c[reg & 7] = v;
+    else if (reg >= 0xA0 && reg < 0xB0) s_cp.base[reg & 15] = v;
+    else if (reg >= 0xB0 && reg < 0xC0) s_cp.stride[reg & 15] = v & 0xFF;
+    else if (reg == 0x30) GXSetCurrentMtx((int)(v & 0x3F));   /* MatrixIndexA */
+    else cp_log_once(9, "CP register %x = %x (ignored)", reg, v);
+}
+
+/* ---- the decoder ---- */
+
+static void cp_run(const uint8_t* p, uint32_t n, int depth);
+
+/* length of the command at p (avail bytes there): 0 = need more bytes,
+ * -1 = not a command */
+static long cp_cmd_len(const uint8_t* p, uint32_t avail) {
+    uint8_t op = p[0];
+    if (op == 0x00 || op == 0x48) return 1;
+    if (op == 0x08) return 6;
+    if (op == 0x10) {
+        if (avail < 5) return 0;
+        return 5 + 4 * (long)(((cp_be32(p + 1) >> 16) & 0xFFFF) + 1);
+    }
+    if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) return 5;
+    if (op == 0x40) return 9;
+    if (op == 0x61) return 5;
+    if (op >= 0x80 && op < 0xC0) return 3;
+    return -1;
+}
+
+/* a complete non-draw command */
+static void cp_exec(const uint8_t* p, int depth) {
+    uint8_t op = p[0];
+    switch (op) {
+    case 0x00: case 0x48: break;   /* NOP, invalidate vertex cache */
+    case 0x08: cp_reg_write(p[1], cp_be32(p + 2)); break;
+    case 0x10: {
+        uint32_t h = cp_be32(p + 1);
+        cp_xf_write(h & 0xFFFF, p + 5, ((h >> 16) & 0xFFFF) + 1);
+        break;
+    }
+    case 0x20: case 0x28: case 0x30: case 0x38: {
+        /* indexed XF load: array 12 + (op - 0x20) / 8 (GX_POS_MTX_ARRAY ...) */
+        uint32_t h = cp_be32(p + 1), arr = 12 + (op - 0x20) / 8;
+        uint32_t n = ((h >> 12) & 15) + 1, addr = h & 0xFFF;
+        if (!s_cp.base[arr]) {
+            cp_log_once(10, "indexed XF load %x without an array", op, 0);
+            break;
         }
-        s_fifo_cmd = 0;
+        cp_xf_write(addr, (const uint8_t*)(uintptr_t)(s_cp.base[arr] + (h >> 16) * s_cp.stride[arr]), n);
+        break;
+    }
+    case 0x40:
+        if (depth >= 8) cp_log_once(11, "display list call nesting too deep", 0, 0);
+        else cp_run((const uint8_t*)(uintptr_t)cp_be32(p + 1), cp_be32(p + 5), depth + 1);
+        break;
+    case 0x61: gx_bp_write(cp_be32(p + 1)); break;
+    default: break;
     }
 }
+
+/* execute a display list */
+static void cp_run(const uint8_t* p, uint32_t n, int depth) {
+    CpDraw d;
+    uint32_t i = 0;
+    d.left = 0;
+    d.pn_prev = -1;
+    if (!p) return;
+    while (i < n) {
+        long len;
+        if (d.left > 0) {
+            if (n - i < (uint32_t)d.L.size) {
+                cp_log_once(12, "display list ends inside a draw (%u bytes left)", n - i, 0);
+                break;
+            }
+            if (g_core) cp_vertex(g_core, &d.L, p + i);
+            i += (uint32_t)d.L.size;
+            if (--d.left == 0) cp_draw_end(&d);
+            continue;
+        }
+        len = cp_cmd_len(p + i, n - i);
+        if (len < 0) {
+            cp_log_once(13, "bad GX opcode %x in a display list", p[i], 0);
+            break;
+        }
+        if (len == 0 || (uint32_t)len > n - i) {
+            cp_log_once(14, "display list ends inside a command (%x)", p[i], 0);
+            break;
+        }
+        if (p[i] >= 0x80) cp_draw_begin(&d, p[i], cp_be16(p + i + 1));
+        else cp_exec(p + i, depth);
+        i += (uint32_t)len;
+    }
+    if (d.left > 0) cp_draw_end(&d);
+}
+
+/* ---- display list recording ---- */
+
+static struct {
+    uint8_t* buf;
+    uint32_t cap, n;
+    int active, overflow;
+} s_dlrec;
+
+static void dlrec_put(const uint8_t* b, uint32_t n) {
+    if (s_dlrec.n + n > s_dlrec.cap) {
+        s_dlrec.overflow = 1;
+        return;
+    }
+    memcpy(s_dlrec.buf + s_dlrec.n, b, n);
+    s_dlrec.n += n;
+}
+
+void GXBeginDisplayList(void* list, uint32_t size) {
+    if (g_core) gx_flush_pending(g_core);
+    s_dlrec.buf = (uint8_t*)list;
+    s_dlrec.cap = size;
+    s_dlrec.n = 0;
+    s_dlrec.overflow = 0;
+    s_dlrec.active = list != NULL;
+}
+
+/* bytes written, padded with NOPs to 32 bytes; 0 on overflow (as the SDK) */
+uint32_t GXEndDisplayList(void) {
+    uint32_t n;
+    if (!s_dlrec.active) return 0;
+    while (s_dlrec.n & 31) {
+        static const uint8_t s_nop = 0;
+        dlrec_put(&s_nop, 1);
+        if (s_dlrec.overflow) break;
+    }
+    s_dlrec.active = 0;
+    n = s_dlrec.overflow ? 0 : s_dlrec.n;
+    if (s_dlrec.overflow) cp_log_once(15, "display list overflow (%u bytes)", s_dlrec.cap, 0);
+    return n;
+}
+
+void GXResetWriteGatherPipe(void) {}
+void __GXSetDirtyState(void) {}
+void GXInvalidateVtxCache(void) {}
+
+/* ---- the write-gather FIFO ---- */
+
+#define CP_FIFO_CAP 4096
+static uint8_t s_fq[CP_FIFO_CAP];
+static uint32_t s_fq_n;
+static CpDraw s_fd;
+
+static void fifo_drain(void) {
+    uint32_t i = 0;
+    for (;;) {
+        uint32_t avail = s_fq_n - i;
+        long len;
+        if (s_fd.left > 0) {
+            if (avail < (uint32_t)s_fd.L.size) break;
+            if (g_core) cp_vertex(g_core, &s_fd.L, s_fq + i);
+            i += (uint32_t)s_fd.L.size;
+            if (--s_fd.left == 0) cp_draw_end(&s_fd);
+            continue;
+        }
+        if (!avail) break;
+        len = cp_cmd_len(s_fq + i, avail);
+        if (len < 0) {
+            cp_log_once(16, "bad GX opcode %x written to the FIFO", s_fq[i], 0);
+            i++;
+            continue;
+        }
+        if (len > CP_FIFO_CAP) {
+            cp_log_once(17, "FIFO command %x too long (%u bytes): dropped", s_fq[i], (uint32_t)len);
+            i = s_fq_n;
+            break;
+        }
+        if (len == 0 || (uint32_t)len > avail) break;
+        if (s_fq[i] >= 0x80) cp_draw_begin(&s_fd, s_fq[i], cp_be16(s_fq + i + 1));
+        else cp_exec(s_fq + i, 0);
+        i += (uint32_t)len;
+    }
+    if (i) {
+        memmove(s_fq, s_fq + i, s_fq_n - i);
+        s_fq_n -= i;
+    }
+}
+
+static void fifo_put(const uint8_t* b, uint32_t n) {
+    if (s_dlrec.active) {
+        dlrec_put(b, n);
+        return;
+    }
+    if (s_fq_n + n > CP_FIFO_CAP) {
+        cp_log_once(18, "FIFO overflow", 0, 0);
+        s_fq_n = 0;
+    }
+    memcpy(s_fq + s_fq_n, b, n);
+    s_fq_n += n;
+    fifo_drain();
+}
+
+void pc_gx_fifo_u8(uint8_t v) { fifo_put(&v, 1); }
+void pc_gx_fifo_s8(int8_t v) { uint8_t b = (uint8_t)v; fifo_put(&b, 1); }
+void pc_gx_fifo_u16(uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v >> 8), (uint8_t)v };
+    fifo_put(b, 2);
+}
+void pc_gx_fifo_s16(int16_t v) { pc_gx_fifo_u16((uint16_t)v); }
 void pc_gx_fifo_u32(uint32_t v) {
-    if (s_fifo_cmd == 0x61)
-        gx_bp_write(v);
-    s_fifo_cmd = 0;
+    uint8_t b[4] = { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
+    fifo_put(b, 4);
+}
+void pc_gx_fifo_f32(float f) {
+    uint32_t v;
+    memcpy(&v, &f, 4);
+    pc_gx_fifo_u32(v);
+}
+
+/* ---- GX API ---- */
+
+void GXCallDisplayList(void* list, uint32_t nbytes) {
+    if (s_dlrec.active) {
+        uint8_t b[9];
+        uint32_t a = cp_addr32(list, "GXCallDisplayList");
+        b[0] = 0x40;
+        b[1] = (uint8_t)(a >> 24); b[2] = (uint8_t)(a >> 16); b[3] = (uint8_t)(a >> 8); b[4] = (uint8_t)a;
+        b[5] = (uint8_t)(nbytes >> 24); b[6] = (uint8_t)(nbytes >> 16);
+        b[7] = (uint8_t)(nbytes >> 8); b[8] = (uint8_t)nbytes;
+        dlrec_put(b, 9);
+        return;
+    }
+    cp_run((const uint8_t*)list, nbytes, 0);
+}
+
+void GXClearVtxDesc(void) {
+    cp_init();
+    /* the SDK keeps GX_VA_POS direct */
+    s_cp.vcd_lo = 1u << 9;
+    s_cp.vcd_hi = 0;
+}
+
+void GXSetVtxDesc(int attr, int type) {
+    cp_init();
+    cp_set_vcd(attr, type);
+}
+
+typedef struct { int attr, cnt, type; uint8_t frac; } PcGxVtxAttrFmtList;  /* GXVtxAttrFmtList */
+_Static_assert(sizeof(PcGxVtxAttrFmtList) == 16, "GXVtxAttrFmtList is 16 bytes");
+
+void GXSetVtxAttrFmt(int fmt, int attr, int cnt, int type, uint8_t frac) {
+    cp_init();
+    cp_vat_set(fmt, attr, cnt, type, frac);
+}
+
+void GXSetVtxAttrFmtv(int fmt, const PcGxVtxAttrFmtList* list) {
+    cp_init();
+    for (; list && list->attr != 0xFF; list++)
+        cp_vat_set(fmt, list->attr, list->cnt, list->type, list->frac);
+}
+
+/* GX_VA_POS .. GX_VA_TEX7 = arrays 0-11, GX_POS_MTX_ARRAY .. GX_LIGHT_ARRAY
+ * (21-24) = 12-15 */
+void GXSetArray(int attr, void* base, uint8_t stride) {
+    int n = attr == CP_VA_NBT ? 1 : attr - CP_VA_POS;
+    cp_init();
+    if (n < 0 || n >= 16) return;
+    s_cp.base[n] = cp_addr32(base, "GXSetArray");
+    s_cp.stride[n] = stride;
+}
+
+void pc_gx_set_vtx_hook(const PcGxVtxHook* hook) { s_vtx_hook = hook; }
+
+void pc_gx_capture(void (*cb)(const PcGxCapDraw* d)) {
+    if (g_core) gx_flush_pending(g_core);
+    s_capture = cb;
+}
+
+/* ---- unit test of the decoder (SMB2_DL_SELFTEST, dl_selftest.c) ---- */
+
+static float s_ut_buf[4096];
+static int s_ut_n, s_ut_draws, s_ut_prim;
+static void ut_cap(const PcGxCapDraw* d) {
+    int n = d->nverts * 16;
+    if (s_ut_n + n + 2 > (int)(sizeof(s_ut_buf) / sizeof(s_ut_buf[0]))) return;
+    s_ut_buf[s_ut_n++] = (float)d->prim;
+    s_ut_buf[s_ut_n++] = (float)d->nverts;
+    memcpy(s_ut_buf + s_ut_n, d->v, n * sizeof(float));
+    s_ut_n += n;
+    s_ut_draws++;
+    s_ut_prim = d->prim;
+}
+static void ut_reset(void) { s_ut_n = 0; s_ut_draws = 0; }
+
+static int ut_fail;
+static void ut_check(int ok, const char* what) {
+    if (!ok) {
+        ut_fail++;
+        fprintf(stderr, "[gx selftest] FAIL: %s\n", what);
+    }
+}
+
+static void ut_put_be(uint8_t** p, uint32_t v, int n) {
+    int k;
+    for (k = n - 1; k >= 0; k--) *(*p)++ = (uint8_t)(v >> (8 * k));
+}
+static void ut_put_f(uint8_t** p, float f) {
+    uint32_t v;
+    memcpy(&v, &f, 4);
+    ut_put_be(p, v, 4);
+}
+
+int pc_gx_cp_selftest(void) {
+    static uint8_t s_dl[1024] __attribute__((aligned(32)));
+    static uint8_t s_rec[1024] __attribute__((aligned(32)));
+    static float s_arr[3][3] = {{1.5f, -2.0f, 3.25f}, {4.0f, 5.5f, -6.0f}, {0.125f, 8.0f, 9.0f}};
+    static const float s_tri[3][3] = {{1.5f, -2.0f, 3.25f}, {4.0f, 5.5f, -6.0f}, {0.125f, 8.0f, 9.0f}};
+    Mtx m, z;
+    float a[16], b[16];
+    int i, r, c, sz;
+    uint8_t* p;
+    GxCore* gl = g_core;
+    void (*prev_cap)(const PcGxCapDraw*) = s_capture;
+
+    if (!gl) {
+        fprintf(stderr, "[gx selftest] no renderer\n");
+        return 1;
+    }
+    ut_fail = 0;
+    cp_init();
+    for (r = 0; r < 3; r++)
+        for (c = 0; c < 4; c++)
+            m[r][c] = (float)(r * 4 + c) * 0.37f - 1.1f + (float)(r == c);
+    memset(z, 0, sizeof z);
+
+    /* position matrix: the stream of load_gx_pos_nrm_mtx(m, 2) */
+    GXLoadPosMtxImm(m, 6);
+    memcpy(a, gl->modelview_matrices[6], sizeof(Mtx));
+    GXLoadPosMtxImm(z, 6);
+    pc_gx_fifo_u8(0x10);
+    pc_gx_fifo_u32(0xB0000 + 12 * 2);
+    for (r = 0; r < 3; r++)
+        for (c = 0; c < 4; c++) pc_gx_fifo_f32(m[r][c]);
+    memcpy(b, gl->modelview_matrices[6], sizeof(Mtx));
+    ut_check(memcmp(a, b, sizeof(Mtx)) == 0, "XF position matrix == GXLoadPosMtxImm");
+
+    /* normal matrix: 3x3, 0x400 + id * 9 */
+    GXLoadNrmMtxImm(m, 6);
+    for (r = 0; r < 3; r++) memcpy(a + r * 3, s_gx.nrm[6][r], 3 * sizeof(float));
+    GXLoadNrmMtxImm(z, 6);
+    pc_gx_fifo_u8(0x10);
+    pc_gx_fifo_u32(0x80000 + 0x400 + 9 * 2);
+    for (r = 0; r < 3; r++)
+        for (c = 0; c < 3; c++) pc_gx_fifo_f32(m[r][c]);
+    for (r = 0; r < 3; r++) memcpy(b + r * 3, s_gx.nrm[6][r], 3 * sizeof(float));
+    ut_check(memcmp(a, b, 9 * sizeof(float)) == 0, "XF normal matrix == GXLoadNrmMtxImm (3x3)");
+
+    /* texture matrix TEXMTX1 (id 33) and post matrix PTTEXMTX1 (id 67) */
+    GXLoadTexMtxImm(m, 33, 0);
+    memcpy(a, gl->texture_matrices[1], sizeof(Mtx));
+    GXLoadTexMtxImm(z, 33, 0);
+    pc_gx_fifo_u8(0x10);
+    pc_gx_fifo_u32(0xB0000 + 33 * 4);
+    for (r = 0; r < 3; r++)
+        for (c = 0; c < 4; c++) pc_gx_fifo_f32(m[r][c]);
+    ut_check(memcmp(a, gl->texture_matrices[1], sizeof(Mtx)) == 0, "XF texture matrix == GXLoadTexMtxImm");
+    GXLoadTexMtxImm(m, 67, 0);
+    memcpy(a, s_ptmtx[1], sizeof(Mtx));
+    GXLoadTexMtxImm(z, 67, 0);
+    pc_gx_fifo_u8(0x10);
+    pc_gx_fifo_u32(0xB0000 + 0x500 + 12);
+    for (r = 0; r < 3; r++)
+        for (c = 0; c < 4; c++) pc_gx_fifo_f32(m[r][c]);
+    ut_check(memcmp(a, s_ptmtx[1], sizeof(Mtx)) == 0, "XF post matrix == GXLoadTexMtxImm(PTTEXMTX1)");
+
+    /* AMBIENT0 / MATERIAL0 (set_material_ambient_regs) */
+    {
+        GXColor col = {0x11, 0x22, 0x33, 0x44};
+        float amb[4], mat[4];
+        GXSetChanAmbColor(4, col);
+        GXSetChanMatColor(4, col);
+        memcpy(amb, s_gx.amb, sizeof amb);
+        memcpy(mat, s_gx.mat, sizeof mat);
+        col.r = col.g = col.b = col.a = 0;
+        GXSetChanAmbColor(4, col);
+        GXSetChanMatColor(4, col);
+        pc_gx_fifo_u8(0x10); pc_gx_fifo_u32(0x100A); pc_gx_fifo_u32(0x11223344);
+        pc_gx_fifo_u8(0x10); pc_gx_fifo_u32(0x100C); pc_gx_fifo_u32(0x11223344);
+        ut_check(memcmp(amb, s_gx.amb, sizeof amb) == 0, "XF AMBIENT0 == GXSetChanAmbColor");
+        ut_check(memcmp(mat, s_gx.mat, sizeof mat) == 0, "XF MATERIAL0 == GXSetChanMatColor");
+    }
+
+    /* BP genMode cull (write_gen_mode_reg), fog colour */
+    {
+        int cull0 = gl->current_cull_mode;
+        pc_gx_fifo_u8(0x61); pc_gx_fifo_u32(0x00000000 | (1u << 14) | 0x10);
+        ut_check(gl->current_cull_mode == 2, "BP genMode hw cull 1 = GX_CULL_BACK");
+        pc_gx_fifo_u8(0x61); pc_gx_fifo_u32(0x00000000 | (2u << 14) | 0x10);
+        ut_check(gl->current_cull_mode == 1, "BP genMode hw cull 2 = GX_CULL_FRONT");
+        pc_gx_fifo_u8(0x61); pc_gx_fifo_u32(0x00000010);
+        ut_check(gl->current_cull_mode == 0, "BP genMode hw cull 0 = GX_CULL_NONE");
+        core_set_cull_mode(gl, cull0);
+    }
+    {
+        float fc[4];
+        memcpy(fc, s_fog_color, sizeof fc);
+        pc_gx_fifo_u8(0x61); pc_gx_fifo_u32(0xF2336699);
+        ut_check(s_fog_color[0] == 0x33 / 255.0f && s_fog_color[1] == 0x66 / 255.0f &&
+                 s_fog_color[2] == 0x99 / 255.0f, "BP fog colour");
+        memcpy(s_fog_color, fc, sizeof fc);
+    }
+
+    /* draws: VCD POS + CLR0 direct, fmt 5 = POS XYZ f32, CLR0 RGBA8 */
+    s_capture = ut_cap;
+    GXClearVtxDesc();
+    GXSetVtxDesc(CP_VA_CLR0, 1);
+    GXSetVtxAttrFmt(5, CP_VA_POS, 1, 4, 0);
+    GXSetVtxAttrFmt(5, CP_VA_CLR0, 1, 5, 0);
+    p = s_dl;
+    ut_put_be(&p, 0x90 | 5, 1);
+    ut_put_be(&p, 3, 2);
+    for (i = 0; i < 3; i++) {
+        for (c = 0; c < 3; c++) ut_put_f(&p, s_tri[i][c]);
+        ut_put_be(&p, 0x10203040u + (uint32_t)i, 4);
+    }
+    sz = (int)(p - s_dl);
+    ut_reset();
+    GXCallDisplayList(s_dl, (uint32_t)sz);
+    memcpy(a, s_ut_buf, 16 * sizeof(float));
+    {
+        int nd = s_ut_n;
+        float ref[2 + 3 * 16];
+        memcpy(ref, s_ut_buf, sizeof ref);
+        ut_check(s_ut_draws == 1 && s_ut_prim == 0x90 && nd == 2 + 48, "DL draw captured");
+        ut_check(ref[2] == 1.5f && ref[2 + 6] == 0x10 / 255.0f && ref[2 + 9] == 0x40 / 255.0f,
+                 "DL draw values");
+        /* the same through the FIFO sinks */
+        ut_reset();
+        pc_gx_fifo_u8(0x90 | 5);
+        pc_gx_fifo_u16(3);
+        for (i = 0; i < 3; i++) {
+            for (c = 0; c < 3; c++) pc_gx_fifo_f32(s_tri[i][c]);
+            pc_gx_fifo_u32(0x10203040u + (uint32_t)i);
+        }
+        ut_check(s_ut_n == nd && memcmp(ref, s_ut_buf, sizeof ref) == 0, "FIFO draw == DL draw");
+        /* recorded through GXBeginDisplayList, replayed */
+        GXBeginDisplayList(s_rec, sizeof s_rec);
+        pc_gx_fifo_u8(0x90 | 5);
+        pc_gx_fifo_u16(3);
+        for (i = 0; i < 3; i++) {
+            for (c = 0; c < 3; c++) pc_gx_fifo_f32(s_tri[i][c]);
+            pc_gx_fifo_u8(0x10); pc_gx_fifo_u8(0x20); pc_gx_fifo_u8(0x30);
+            pc_gx_fifo_u8((uint8_t)(0x40 + i));
+        }
+        ut_reset();
+        sz = (int)GXEndDisplayList();
+        ut_check(s_ut_n == 0, "nothing drawn while recording");
+        ut_check(sz == 64 && memcmp(s_rec, s_dl, 3 + 3 * 16) == 0 && s_rec[63] == 0,
+                 "recorded list = GC bytes, padded to 32");
+        GXCallDisplayList(s_rec, (uint32_t)sz);
+        ut_check(s_ut_n == nd && memcmp(ref, s_ut_buf, sizeof ref) == 0, "replayed list == DL draw");
+        /* call display list through the FIFO (g_write_to_gfx_fifos) */
+        ut_reset();
+        pc_gx_fifo_u8(0x40);
+        pc_gx_fifo_u32(cp_addr32(s_rec, "test"));
+        pc_gx_fifo_u32((uint32_t)sz);
+        ut_check(s_ut_n == nd && memcmp(ref, s_ut_buf, sizeof ref) == 0, "FIFO 0x40 call == DL draw");
+        /* indexed positions (INDEX8 / INDEX16) from an array */
+        GXSetArray(CP_VA_POS, s_arr, 12);
+        for (r = 2; r <= 3; r++) {
+            GXSetVtxDesc(CP_VA_POS, r);
+            p = s_dl;
+            ut_put_be(&p, 0x90 | 5, 1);
+            ut_put_be(&p, 3, 2);
+            for (i = 0; i < 3; i++) {
+                ut_put_be(&p, (uint32_t)i, r == 2 ? 1 : 2);
+                ut_put_be(&p, 0x10203040u + (uint32_t)i, 4);
+            }
+            /* the array is read as GC (big-endian) data */
+            for (i = 0; i < 9; i++) {
+                uint8_t* q = (uint8_t*)&s_arr[0][0] + 4 * i;
+                ut_put_f(&q, s_tri[i / 3][i % 3]);
+            }
+            ut_reset();
+            GXCallDisplayList(s_dl, (uint32_t)(p - s_dl));
+            ut_check(s_ut_n == nd && memcmp(ref, s_ut_buf, sizeof ref) == 0,
+                     r == 2 ? "INDEX8 positions == direct" : "INDEX16 positions == direct");
+        }
+        /* CP loads from a display list: VCD + VAT (s16 frac 13, RGB565) */
+        p = s_dl;
+        ut_put_be(&p, 0x08, 1); ut_put_be(&p, 0x50, 1);
+        ut_put_be(&p, (1u << 9) | (1u << 13), 4);       /* POS, CLR0 direct */
+        ut_put_be(&p, 0x08, 1); ut_put_be(&p, 0x75, 1);
+        ut_put_be(&p, (1u << 30) | 1u | (3u << 1) | (13u << 4) | (1u << 13) | (0u << 14), 4);
+        ut_put_be(&p, 0x98 | 5, 1);
+        ut_put_be(&p, 1, 2);
+        ut_put_be(&p, (uint32_t)(uint16_t)(int16_t)(-8192 * 3), 2);
+        ut_put_be(&p, 4096, 2);
+        ut_put_be(&p, 1, 2);
+        ut_put_be(&p, 0xF800, 2);
+        ut_reset();
+        GXCallDisplayList(s_dl, (uint32_t)(p - s_dl));
+        ut_check(s_ut_draws == 1 && s_ut_prim == 0x98 && s_ut_buf[2] == -3.0f &&
+                 s_ut_buf[3] == 0.5f && s_ut_buf[4] == 1.0f / 8192.0f &&
+                 s_ut_buf[2 + 6] == 1.0f && s_ut_buf[2 + 7] == 0.0f && s_ut_buf[2 + 9] == 1.0f,
+                 "CP VCD/VAT loads, s16 frac 13, RGB565");
+    }
+    s_capture = prev_cap;
+    GXClearVtxDesc();
+    fprintf(stderr, "[gx selftest] XF/BP/CP decoder: %s (%d failures)\n",
+            ut_fail ? "FAIL" : "ok", ut_fail);
+    return ut_fail != 0;
 }
 
 /* ---- per-flush constants ---- */

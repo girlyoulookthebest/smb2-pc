@@ -32,7 +32,8 @@ extern int g_audio_null_arg;
 
 enum {
     CMD_WRAP = 1, CMD_VSTART, CMD_VSET, CMD_VSTOP, CMD_SUPLOAD, CMD_SSTART,
-    CMD_SSET, CMD_SSTOP, CMD_FREE, CMD_TICK, CMD_VAUX, CMD_AUXSET, CMD_RUN
+    CMD_SSET, CMD_SSTOP, CMD_FREE, CMD_TICK, CMD_VAUX, CMD_AUXSET, CMD_RUN,
+    CMD_DSTART, CMD_DSET, CMD_DSTOP
 };
 
 typedef struct { uint32_t type, size; int32_t idx, pad; } CmdHdr;
@@ -43,6 +44,8 @@ typedef struct { int16_t coefs[16]; uint64_t step; float gl, gr; int32_t cat, pa
 typedef struct { float g[ADSP_AUX_GAINS]; } CmdVAux;
 typedef struct { adsp_aux_fn fn[2]; void *user[2]; } CmdAuxSet;
 typedef struct { adsp_fn fn; uint32_t bytes, pad; } CmdRun;   /* + arg bytes */
+typedef struct { const uint8_t *adp; uint32_t bytes, pad; float gl, gr; } CmdDStart;
+typedef struct { float gl, gr; int32_t paused, pad; } CmdDSet;
 
 #define CMDQ_SIZE (16u << 20)
 static uint8_t *s_q;
@@ -112,8 +115,26 @@ typedef struct {
     int cat;                                         /* ADSP_CAT_* */
 } DStream;
 
+/* DVD audio stream (DTK): GameCube disc ADPCM, 32-byte blocks of 28 stereo
+ * samples at 48 kHz.  Block layout: bytes 0 and 1 = the headers of the
+ * low-nibble and high-nibble channels (high nibble: predictor 0-3, low
+ * nibble: shift), bytes 2-3 repeat them, bytes 4-31 hold one sample pair
+ * each.  The high-nibble channel is the left one, as Dolphin plays it (its
+ * DTK dump matches this decoder sample for sample).  The decoder keeps its
+ * history with 6 fraction bits. */
+typedef struct {
+    int on, paused;
+    const uint8_t *adp;
+    uint32_t blocks, blk;           /* block count, next block to decode */
+    int sub;                        /* next sample in pcm[] (28 = need block) */
+    int32_t hist[2][2];             /* [channel][t-1, t-2] */
+    int16_t pcm[28 * 2];
+    float gl, gr, cl, cr;
+} DDtk;
+
 static DVoice  s_voices[ADSP_MAX_VOICES];
 static DStream s_streams[ADSP_MAX_STREAMS];
+static DDtk    s_dtk;
 static atomic_uint s_masterBits;
 
 /* Mixer (docs/audio.md "Mixer"): user volume per category, set from the game
@@ -207,6 +228,39 @@ static inline int16_t stream_decode(DStream *st)
     st->h1 = s;
     st->decIdx++;
     return (int16_t)s;
+}
+
+static inline int16_t dtk_sample(int32_t *hist, int nib, uint8_t hdr)
+{
+    /* predictor weights in 1/64 */
+    static const int32_t k1[4] = { 0, 60, 115, 98 }, k2[4] = { 0, 0, -52, -55 };
+    int p = (hdr >> 4) & 3, shift = hdr & 0xF;
+    int32_t pred, cur, out;
+
+    pred = (hist[0] * k1[p] + hist[1] * k2[p] + 32) >> 6;
+    if (pred > 0x1FFFFF) pred = 0x1FFFFF;
+    if (pred < -0x200000) pred = -0x200000;
+    /* sign-extend the nibble to the top of 16 bits, scale down by shift */
+    cur = ((int32_t)(int16_t)(uint16_t)(nib << 12) >> shift) * 64 + pred;
+    hist[1] = hist[0];
+    hist[0] = cur;
+    out = cur >> 6;
+    if (out > 32767) out = 32767;
+    if (out < -32768) out = -32768;
+    return (int16_t)out;
+}
+
+static void dtk_decode_block(DDtk *d)
+{
+    const uint8_t *b = d->adp + (size_t)d->blk * 32;
+    int i;
+
+    for (i = 0; i < 28; i++) {
+        d->pcm[i * 2] = dtk_sample(d->hist[0], b[4 + i] >> 4, b[1]);
+        d->pcm[i * 2 + 1] = dtk_sample(d->hist[1], b[4 + i] & 0xF, b[0]);
+    }
+    d->blk++;
+    d->sub = 0;
 }
 
 /* One voice's aux sends for this tick, rendered at the DSP's 32 kHz from
@@ -367,6 +421,26 @@ static void render_tick(void)
         st->cr = st->gr;
         if (st->stopping)
             st->on = 0;
+    }
+
+    if (s_dtk.on && !s_dtk.paused) {
+        DDtk *d = &s_dtk;
+        float *out = cmix[ADSP_CAT_MUSIC], *g = cg[ADSP_CAT_MUSIC];
+        float dl = (d->gl - d->cl) / ADSP_TICK_FRAMES, dr = (d->gr - d->cr) / ADSP_TICK_FRAMES;
+        for (i = 0; i < ADSP_TICK_FRAMES; i++) {
+            d->cl += dl;
+            d->cr += dr;
+            if (d->sub >= 28) {
+                if (d->blk >= d->blocks)
+                    continue;   /* end of the track: silence */
+                dtk_decode_block(d);
+            }
+            out[i * 2] += d->pcm[d->sub * 2] * (1.0f / 32768.0f) * d->cl * g[i];
+            out[i * 2 + 1] += d->pcm[d->sub * 2 + 1] * (1.0f / 32768.0f) * d->cr * g[i];
+            d->sub++;
+        }
+        d->cl = d->gl;
+        d->cr = d->gr;
     }
 
     for (n = 0; n < ADSP_MAX_VOICES; n++) {
@@ -600,7 +674,28 @@ static void worker_process(void)
             if (st->on) { st->gl = st->gr = 0; st->stopping = 1; }
             break;
         }
+        case CMD_DSTART: {
+            CmdDStart *c = p;
+            memset(&s_dtk, 0, sizeof(s_dtk));
+            s_dtk.on = 1;
+            s_dtk.adp = c->adp;
+            s_dtk.blocks = c->bytes / 32;
+            s_dtk.sub = 28;
+            s_dtk.gl = c->gl; s_dtk.gr = c->gr;   /* fade in over the first tick */
+            break;
+        }
+        case CMD_DSET: {
+            CmdDSet *c = p;
+            s_dtk.gl = c->gl; s_dtk.gr = c->gr;
+            s_dtk.paused = c->paused;
+            break;
+        }
+        case CMD_DSTOP:
+            memset(&s_dtk, 0, sizeof(s_dtk));
+            break;
         case CMD_FREE:
+            if (s_dtk.adp && *(void **)p == (void *)s_dtk.adp)
+                memset(&s_dtk, 0, sizeof(s_dtk));   /* its stop was dropped */
             free(*(void **)p);
             break;
         case CMD_TICK:
@@ -721,6 +816,20 @@ void adsp_stream_set(int s, uint64_t step, float gl, float gr)
 }
 
 void adsp_stream_stop(int s) { q_reserve(CMD_SSTOP, s, 0); }
+
+void adsp_dtk_start(const uint8_t *adp, uint32_t bytes, float gl, float gr)
+{
+    CmdDStart *c = q_reserve(CMD_DSTART, 0, sizeof(*c));
+    if (c) { c->adp = adp; c->bytes = bytes; c->gl = gl; c->gr = gr; }
+}
+
+void adsp_dtk_set(float gl, float gr, int paused)
+{
+    CmdDSet *c = q_reserve(CMD_DSET, 0, sizeof(*c));
+    if (c) { c->gl = gl; c->gr = gr; c->paused = paused; }
+}
+
+void adsp_dtk_stop(void) { q_reserve(CMD_DSTOP, 0, 0); }
 
 void adsp_free(void *ptr)
 {

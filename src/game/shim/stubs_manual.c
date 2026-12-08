@@ -128,22 +128,7 @@ void shim_install_crash_handler(void)
 void shim_install_crash_handler(void) { }
 #endif
 
-/* ---- GC locked cache (16KB L1 scratch) ----
- * The DOL carves ViewMatrices (ord table state) and friends out of this
- * region; main_loop.c stores the returned pointer in g_ord_tbl_stuff[0]
- * and camera.c/polydisp.c write matrices through it. */
-static unsigned char s_locked_cache[0x4000] __attribute__((aligned(32)));
-void *g_something_with_locked_cache(int mode)
-{
-    (void)mode;
-    return s_locked_cache;
-}
-void fn_80064FE0(void *p) { (void)p; }  /* release locked cache */
-
-void g_something_with_locked_cache_2(void *dest, int value, uint32_t size)
-{
-    memset(dest, value, size);
-}
+/* GC locked cache: locked_cache.c */
 
 /* ---- hang watchdog: if video_finish_frame stops being reached, suspend the
  * main thread, print its eip + stack (symbolize offline like a crash), die. */
